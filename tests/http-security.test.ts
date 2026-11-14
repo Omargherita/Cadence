@@ -87,6 +87,48 @@ describe("HTTP trust", () => {
       expect((await app.inject({ url: "/api/v2/health", headers: { host: alias } })).statusCode).toBe(200);
   });
 
+  it("accepts Vite proxy hosts in development and requires matching mutation origins", async () => {
+    const env = { NODE_ENV: "development" };
+    const hosts = ["localhost:5173", "127.0.0.1:5173", "[::1]:5173"];
+    expect(config(env).allowedHosts).toEqual(hosts);
+    const { app, db } = await fixture(env);
+    for (const host of hosts) {
+      const headers = { host, origin: `http://${host}`, ...version };
+      expect((await app.inject({ url: "/api/v2/tasks", headers })).statusCode, host).toBe(200);
+      expect((await app.inject({ method: "POST", url: "/api/v2/tasks", headers, payload: { title: "Vite proxy" } })).statusCode, host).toBe(201);
+      for (const origin of ["http://evil.com", "http://localhost:5006", ...hosts.filter((other) => other !== host).map((other) => `http://${other}`)]) {
+        const response = await app.inject({ method: "POST", url: "/api/v2/tasks", headers: { ...headers, origin }, payload: { title: "forbidden" } });
+        expect(response.statusCode, `${host} Origin: ${origin}`).toBe(403);
+      }
+    }
+    expect(db.prepare("SELECT COUNT(*) n FROM tasks").get()).toEqual({ n: hosts.length });
+  });
+
+  it.each([
+    { NODE_ENV: undefined },
+    { NODE_ENV: "production" },
+    { NODE_ENV: "test" },
+    { NODE_ENV: "development", CADENCE_ALLOWED_HOSTS: "" },
+  ])("keeps Vite proxy hosts untrusted with %j", async (env) => {
+    expect(config(env).allowedHosts).toEqual([]);
+    const { app, db } = await fixture(env);
+    for (const host of ["localhost:5173", "127.0.0.1:5173", "[::1]:5173"]) {
+      for (const method of ["GET", "POST"] as const) {
+        const response = await app.inject({ method, url: "/api/v2/tasks", headers: { host, origin: `http://${host}`, ...version } });
+        expect(response.statusCode, `${method} Host: ${host}`).toBe(403);
+      }
+    }
+    expect(db.prepare("SELECT COUNT(*) n FROM tasks").get()).toEqual({ n: 0 });
+  });
+
+  it("preserves explicit allowed hosts in development instead of adding Vite defaults", async () => {
+    const env = { NODE_ENV: "development", CADENCE_ALLOWED_HOSTS: " proxy.test:8443, " };
+    expect(config(env).allowedHosts).toEqual(["proxy.test:8443"]);
+    const { app } = await fixture(env);
+    expect((await app.inject({ url: "/api/v2/health", headers: { host: "proxy.test:8443" } })).statusCode).toBe(200);
+    expect((await app.inject({ url: "/api/v2/health", headers: { host: "localhost:5173" } })).statusCode).toBe(403);
+  });
+
   it("accepts a configured non-loopback IPv6 host", async () => {
     const { app } = await fixture({ CADENCE_HOST: "2001:db8::1", CADENCE_PORT: "8123" });
     expect((await app.inject({ url: "/api/v2/health", headers: { host: "[2001:db8::1]:8123" } })).statusCode).toBe(200);

@@ -16,7 +16,7 @@ CADENCE_DATA_DIR=/tmp/cadence-v2-stage CADENCE_PYTHON_BIN=/home/omar/.local/shar
 
 Direct `npx playwright test` also builds the client before starting its server; `npm run test:e2e` skips that second build with `CADENCE_E2E_CLIENT_BUILT=1`.
 
-`CADENCE_DATA_DIR` defaults to `~/.local/share/cadence/v2`; `CADENCE_PYTHON_BIN` defaults to its `analyzer-venv/bin/python`. Environment paths must be absolute. See `.env.example`. For frontend development, run `npm run dev` and `npm run dev -w client` separately; Vite proxies API requests to port 5006.
+`CADENCE_DATA_DIR` defaults to `~/.local/share/cadence/v2`; `CADENCE_PYTHON_BIN` defaults to its `analyzer-venv/bin/python`. Environment paths must be absolute. See `.env.example`. For frontend development, run `npm run dev` and `npm run dev -w client` separately; Vite proxies API requests to port 5006. The server's `npm run dev` sets `NODE_ENV=development`, which trusts the Vite dev proxy hosts `localhost:5173`, `127.0.0.1:5173`, and `[::1]:5173` by default. Override these defaults with the comma-separated `CADENCE_ALLOWED_HOSTS`; an explicitly empty value disables them. Production, test, and unset `NODE_ENV` receive no additional allowed hosts by default. Mutations still require a matching Origin when one is supplied.
 
 All writes require `/api/v2/` and `X-Cadence-Client-Version: 2`. Week boundaries use Saturday 00:00 Asia/Amman. Future plans freeze at that boundary; day-of progress, additions, cancellation, and reopening remain available. Reports reconstruct history from task events, renew leases every 30 seconds, and fence stale workers by claim token. The report drawer combines provider guidance with attribution and server-computed completed/missed/expected lists.
 

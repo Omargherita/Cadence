@@ -181,13 +181,39 @@ describe("Phase 1 invariants", () => {
         )
         .run(id, first.claim_token).changes,
     ).toBe(0);
-    db.prepare(
-      "UPDATE weekly_reports SET lease_expires_at=NULL WHERE id=?",
-    ).run(id);
+    db.prepare("UPDATE weekly_reports SET lease_expires_at=? WHERE id=?").run(
+      "2000-01-01T00:00:00.000Z", id,
+    );
     await service.tick();
-    expect(
-      db.prepare("SELECT status,error FROM weekly_reports WHERE id=?").get(id),
-    ).toEqual({ status: "failed", error: "Error: No configured providers" });
+    expect(db.prepare(
+      "SELECT status,attempts,claim_token,lease_expires_at FROM weekly_reports WHERE id=?",
+    ).get(id)).toEqual({
+      status: "pending", attempts: 2, claim_token: null, lease_expires_at: null,
+    });
+    const { CliProvider } = await import("../server/providers/index.js");
+    const provider = new CliProvider("codex", "unused");
+    provider.readiness = {
+      installed: true, configured: true, capable: true, lastRun: null,
+    };
+    provider.run = async () => {
+      const reclaimed = db.prepare(
+        "SELECT attempts,claim_token FROM weekly_reports WHERE id=?",
+      ).get(id) as { attempts: number; claim_token: string };
+      expect(reclaimed.attempts).toBe(3);
+      expect(reclaimed.claim_token).not.toBe(second.claim_token);
+      throw new Error("Provider failed");
+    };
+    const readyService = new ReportService(db, [provider], "Asia/Amman");
+    db.prepare("UPDATE weekly_reports SET status='running',claim_token=?,lease_expires_at=? WHERE id=?").run(
+      second.claim_token,
+      "2000-01-01T00:00:00.000Z", id,
+    );
+    await readyService.tick();
+    expect(db.prepare(
+      "SELECT status,attempts,error FROM weekly_reports WHERE id=?",
+    ).get(id)).toEqual({
+      status: "failed", attempts: 3, error: "Error: Error: Provider failed",
+    });
   });
   it("rejects Type 2 MIDI before allocating a take number and never reuses deleted numbers", async () => {
     const { piano, takes, db } = await fixture();

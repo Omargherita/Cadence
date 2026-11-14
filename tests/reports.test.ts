@@ -1,4 +1,9 @@
 import { afterEach, expect, it, vi } from "vitest";
+import { writeFile, readFile, access } from "node:fs/promises";
+import { join } from "node:path";
+import { z } from "zod";
+import { buildApp } from "../server/app.js";
+import { config } from "../server/config.js";
 import { DateTime } from "luxon";
 import { fixture } from "./helpers.js";
 import { saveTask } from "../server/features/tasks/service.js";
@@ -13,6 +18,8 @@ const clean: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
   vi.useRealTimers();
   for (const fn of clean.splice(0).reverse()) await fn();
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
 });
 it("reconstructs offline weeks from event snapshots and respects Friday 24:00 Amman", async () => {
   const f = await fixture();
@@ -243,4 +250,137 @@ it.each(["pending", "running"])("never claims an exhausted %s report", async (st
   expect(service.claim()).toBeUndefined();
   f.db.prepare("UPDATE weekly_reports SET attempts=2 WHERE id=?").run(id);
   expect(service.claim()?.attempts).toBe(3);
+});
+
+it.each(["claim", "tick"] as const)("%s recovers only expired exhausted running leases", async (operation) => {
+  const f = await fixture();
+  clean.push(f.close);
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2026-11-18T10:00:00.000Z"));
+  const service = new ReportService(f.db, [], "Asia/Amman");
+  const at = new Date().toISOString();
+  const cases = [
+    { attempts: 3, lease: at, error: null, failed: true },
+    { attempts: 4, lease: "2000-01-01T00:00:00.000Z", error: "Prior error", failed: true },
+    { attempts: 3, lease: null, error: null, failed: false },
+    { attempts: 3, lease: "2099-01-01T00:00:00.000Z", error: null, failed: false },
+  ];
+  for (const test of cases) {
+    const id = service.enqueue("2026-11-07", "manual")!;
+    f.db.prepare("UPDATE weekly_reports SET status='running',attempts=?,claim_token='old',lease_expires_at=?,error=?,updated_at='old' WHERE id=?")
+      .run(test.attempts, test.lease, test.error, id);
+    await service[operation]();
+    expect(f.db.prepare("SELECT status,attempts,claim_token,lease_expires_at,error,updated_at FROM weekly_reports WHERE id=?").get(id)).toEqual({
+      status: test.failed ? "failed" : "running",
+      attempts: test.attempts,
+      claim_token: test.failed ? null : "old",
+      lease_expires_at: test.failed ? null : test.lease,
+      error: test.failed ? test.error ?? "Report lease expired after maximum attempts" : test.error,
+      updated_at: test.failed ? at : "old",
+    });
+  }
+});
+
+it.each(["installed", "configured", "capable"] as const)("waits without consuming attempts until provider %s readiness returns", async (field) => {
+  const f = await fixture();
+  clean.push(f.close);
+  const provider = new CliProvider("codex", "unused");
+  provider.readiness = { installed: true, configured: true, capable: true, lastRun: null };
+  provider.readiness[field] = false;
+  provider.run = vi.fn().mockResolvedValue({ summary: "Recovered", completed: [], concerns: [], nextWeek: [] });
+  const service = new ReportService(f.db, [provider], "Asia/Amman");
+  const pending = service.enqueue("2026-11-07", "manual")!;
+  const expired = service.enqueue("2026-10-31", "manual")!;
+  const active = service.enqueue("2026-10-24", "manual")!;
+  f.db.prepare("UPDATE weekly_reports SET status='running',attempts=2,claim_token='old',lease_expires_at=? WHERE id=?")
+    .run("2000-01-01T00:00:00.000Z", expired);
+  f.db.prepare("UPDATE weekly_reports SET status='running',attempts=1,claim_token='active',lease_expires_at=? WHERE id=?")
+    .run("2099-01-01T00:00:00.000Z", active);
+  const claim = vi.spyOn(service, "claim");
+  for (let i = 0; i < 3; i++) await service.tick();
+  expect(claim).not.toHaveBeenCalled();
+  const read = (id: string) => f.db.prepare("SELECT status,attempts,claim_token,lease_expires_at FROM weekly_reports WHERE id=?").get(id);
+  expect(read(pending)).toEqual({ status: "pending", attempts: 0, claim_token: null, lease_expires_at: null });
+  expect(read(expired)).toEqual({ status: "pending", attempts: 2, claim_token: null, lease_expires_at: null });
+  expect(read(active)).toEqual({ status: "running", attempts: 1, claim_token: "active", lease_expires_at: "2099-01-01T00:00:00.000Z" });
+  expect(provider.run).not.toHaveBeenCalled();
+  provider.readiness[field] = true;
+  await service.tick();
+  await service.tick();
+  expect(f.db.prepare("SELECT status,attempts FROM weekly_reports WHERE id=?").get(pending)).toEqual({ status: "succeeded", attempts: 1 });
+  expect(f.db.prepare("SELECT status,attempts FROM weekly_reports WHERE id=?").get(expired)).toEqual({ status: "succeeded", attempts: 3 });
+  expect(provider.run).toHaveBeenCalledTimes(2);
+});
+
+const codexFlags = "--image --skip-git-repo-check --ephemeral --sandbox --add-dir --output-schema --output-last-message";
+it("coalesces probes and atomically publishes readiness while preserving a concurrent lastRun", async () => {
+  const f = await fixture();
+  clean.push(f.close);
+  vi.stubEnv("CADENCE_CONFIGURED_PROVIDERS", "codex");
+  const command = join(f.dir, "codex"), started = join(f.dir, "started"), release = join(f.dir, "release"), calls = join(f.dir, "calls");
+  await writeFile(command, `#!/usr/bin/node
+const fs = require('fs'), args = process.argv.slice(2);
+if (args.includes('--help')) {
+  fs.appendFileSync(${JSON.stringify(calls)}, 'probe\\n');
+  fs.writeFileSync(${JSON.stringify(started)}, '');
+  const timer = setInterval(() => {
+    if (fs.existsSync(${JSON.stringify(release)})) {
+      const help = fs.readFileSync(${JSON.stringify(release)}, 'utf8');
+      if (help) {
+        clearInterval(timer);
+        console.log(help);
+      }
+    }
+  }, 10);
+} else {
+  fs.readFileSync(0);
+  fs.writeFileSync(args[args.indexOf('-o') + 1], JSON.stringify({ok:true}));
+}
+`, { mode: 0o700 });
+  const provider = new CliProvider("codex", command);
+  provider.readiness = { installed: true, configured: true, capable: true, error: "Old error", lastRun: { at: "old", ok: false } };
+  const prior = provider.readiness;
+  const first = provider.probe(), second = provider.probe();
+  clean.push(async () => { await writeFile(release, codexFlags); await first; });
+  expect(second).toBe(first);
+  await vi.waitFor(() => access(started));
+  expect(provider.readiness).toBe(prior);
+  expect(await provider.run("Test", z.object({ ok: z.boolean() }))).toEqual({ ok: true });
+  const lastRun = provider.readiness.lastRun;
+  await writeFile(release, codexFlags);
+  const [one, two] = await Promise.all([first, second]);
+  expect(one).toBe(two);
+  expect(provider.readiness).toEqual({ installed: true, configured: true, capable: true, lastRun });
+  expect(await readFile(calls, "utf8")).toBe("probe\n");
+  await writeFile(release, "missing flags");
+  await provider.probe();
+  expect(provider.readiness).toEqual({ installed: true, configured: true, capable: false, error: "Installed CLI is missing required flags", lastRun });
+  expect(await readFile(calls, "utf8")).toBe("probe\nprobe\n");
+});
+
+it("periodically refreshes readiness and completes a waiting report after configuration becomes ready", async () => {
+  const f = await fixture();
+  clean.push(f.close);
+  vi.stubEnv("PATH", f.dir);
+  vi.stubEnv("CADENCE_OPENCODE_BIN", join(f.dir, "missing-opencode"));
+  vi.stubEnv("CADENCE_CONFIGURED_PROVIDERS", "");
+  await writeFile(join(f.dir, "codex"), `#!/usr/bin/node
+const fs = require('fs'), args = process.argv.slice(2);
+if (args.includes('--help')) console.log(${JSON.stringify(codexFlags)});
+else {
+  fs.readFileSync(0);
+  fs.writeFileSync(args[args.indexOf('-o') + 1], JSON.stringify({summary:'Ready now',completed:[],concerns:[],nextWeek:[]}));
+}
+`, { mode: 0o700 });
+  const built = await buildApp({ db: f.db, cfg: config({ CADENCE_DATA_DIR: f.dir }), probeIntervalMs: 50 });
+  clean.push(() => built.app.close());
+  const provider = built.providers[0]!;
+  expect(provider.readiness).toMatchObject({ installed: true, capable: true, configured: false });
+  const id = built.reports.enqueue("2026-11-07", "manual")!;
+  await built.reports.tick();
+  expect(f.db.prepare("SELECT status,attempts FROM weekly_reports WHERE id=?").get(id)).toEqual({ status: "pending", attempts: 0 });
+  vi.stubEnv("CADENCE_CONFIGURED_PROVIDERS", "codex");
+  await vi.waitFor(() => expect(provider.readiness.configured).toBe(true), { timeout: 3000 });
+  await vi.waitFor(() => expect(f.db.prepare("SELECT status,attempts FROM weekly_reports WHERE id=?").get(id)).toEqual({ status: "succeeded", attempts: 1 }), { timeout: 10000 });
+  expect(provider.readiness.lastRun?.ok).toBe(true);
 });

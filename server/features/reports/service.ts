@@ -69,9 +69,17 @@ export class ReportService {
       return result.changes ? id : null;
     });
   }
+  private recoverExpiredLeases(at: string) {
+    this.db
+      .prepare(
+        `UPDATE weekly_reports SET status='failed',claim_token=NULL,lease_expires_at=NULL,error=COALESCE(error, 'Report lease expired after maximum attempts'),updated_at=? WHERE status='running' AND attempts>=3 AND lease_expires_at IS NOT NULL AND lease_expires_at<=?`,
+      )
+      .run(at, at);
+  }
   claim(): Report | undefined {
     return immediate(this.db, () => {
       const at = now();
+      this.recoverExpiredLeases(at);
       const row = this.db
         .prepare(
           `SELECT * FROM weekly_reports WHERE (status='pending' OR status='running') AND attempts < 3 AND (lease_expires_at IS NULL OR lease_expires_at<=?) ORDER BY created_at LIMIT 1`,
@@ -88,6 +96,23 @@ export class ReportService {
     });
   }
   async tick() {
+    const available = this.providers.filter(
+      (p) =>
+        p.readiness.installed &&
+        p.readiness.configured &&
+        p.readiness.capable,
+    );
+    immediate(this.db, () => {
+      const at = now();
+      this.recoverExpiredLeases(at);
+      if (!available.length)
+        this.db
+          .prepare(
+            `UPDATE weekly_reports SET status='pending',claim_token=NULL,lease_expires_at=NULL,updated_at=? WHERE status='running' AND attempts<3 AND lease_expires_at IS NOT NULL AND lease_expires_at<=?`,
+          )
+          .run(at, at);
+    });
+    if (!available.length) return;
     const row = this.claim();
     if (!row) return;
     const renew = setInterval(
@@ -105,14 +130,7 @@ export class ReportService {
           ),
       30000,
     );
-    const available = this.providers.filter(
-      (p) =>
-        p.readiness.installed &&
-        p.readiness.configured &&
-        p.readiness.capable,
-    );
     try {
-      if (!available.length) throw new Error("No configured providers");
       const { start, end } = weekBounds(row.week_start, this.tz);
       const baseline = freezeBaseline(this.db, row.week_start, this.tz);
       const events = this.db
@@ -191,7 +209,7 @@ export class ReportService {
           `UPDATE weekly_reports SET status=?,claim_token=NULL,error=?,lease_expires_at=NULL,updated_at=? WHERE id=? AND claim_token=? AND status='running' AND lease_expires_at>?`,
         )
         .run(
-          available.length && row.attempts < 3 ? "pending" : "failed",
+          row.attempts < 3 ? "pending" : "failed",
           String(e),
           now(),
           row.id,

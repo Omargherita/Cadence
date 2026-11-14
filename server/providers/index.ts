@@ -39,12 +39,19 @@ export class CliProvider {
     public name: ProviderName,
     public command: string,
   ) {}
-  async probe() {
-    this.readiness = {
+  private inFlightProbe?: Promise<Readiness>;
+  probe(): Promise<Readiness> {
+    if (!this.inFlightProbe)
+      this.inFlightProbe = this.probeNext().finally(() => {
+        this.inFlightProbe = undefined;
+      });
+    return this.inFlightProbe;
+  }
+  private async probeNext(): Promise<Readiness> {
+    const next: Omit<Readiness, "lastRun"> = {
       installed: false,
       configured: false,
       capable: false,
-      lastRun: this.readiness.lastRun,
     };
     try {
       const { stdout, stderr } = await runProcess(
@@ -59,7 +66,7 @@ export class CliProvider {
           env: this.name === "opencode" ? openCodeEnv() : undefined,
         },
       );
-      this.readiness.installed = true;
+      next.installed = true;
       const help = stdout + stderr;
       const required =
         this.name === "codex"
@@ -82,24 +89,25 @@ export class CliProvider {
                 "--disable-slash-commands",
               ]
             : ["--format", "--standalone", "--file"];
-      this.readiness.capable = required.every((flag) => help.includes(flag));
-      if (!this.readiness.capable)
-        this.readiness.error = "Installed CLI is missing required flags";
+      next.capable = required.every((flag) => help.includes(flag));
+      if (!next.capable)
+        next.error = "Installed CLI is missing required flags";
     } catch (e) {
-      this.readiness.error = String(e);
+      next.error = String(e);
     }
     const explicit = process.env.CADENCE_CONFIGURED_PROVIDERS;
-    this.readiness.configured =
+    next.configured =
       explicit !== undefined
         ? explicit
             .split(",")
             .map((s) => s.trim())
             .includes(this.name)
-        : await this.detectConfigured();
+        : await this.detectConfigured(next);
+    this.readiness = { ...next, lastRun: this.readiness.lastRun };
     return this.readiness;
   }
-  private async detectConfigured() {
-    if (!this.readiness.installed || !this.readiness.capable) return false;
+  private async detectConfigured(next: Omit<Readiness, "lastRun">) {
+    if (!next.installed || !next.capable) return false;
     try {
       if (this.name === "codex") {
         await runProcess(this.command, ["login", "status"], {

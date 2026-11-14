@@ -38,6 +38,7 @@ export async function buildApp(
     runtimeLock?: boolean;
     workers?: boolean;
     probeProviders?: boolean;
+    probeIntervalMs?: number;
   } = {},
 ) {
   const cfg = options.cfg ?? config();
@@ -403,7 +404,8 @@ export async function buildApp(
           ),
       );
     let previewBusy = false,
-      reportBusy = false;
+      reportBusy = false,
+      probeBusy = false;
     const track = (fn: () => Promise<unknown>) => {
       const promise = fn()
         .catch((e) => app.log.error(e))
@@ -412,6 +414,21 @@ export async function buildApp(
     };
     if (options.workers !== false) {
       reports.schedule();
+      if (options.probeProviders !== false)
+        timers.push(
+          setInterval(() => {
+            if (!probeBusy) {
+              probeBusy = true;
+              track(async () => {
+                try {
+                  await Promise.all(providers.map((p) => p.probe()));
+                } finally {
+                  probeBusy = false;
+                }
+              });
+            }
+          }, options.probeIntervalMs ?? 60_000),
+        );
       timers.push(setInterval(() => track(() => takeWorker.tick()), 1000));
       timers.push(
         setInterval(() => {

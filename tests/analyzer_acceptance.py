@@ -1,6 +1,8 @@
 import importlib.util
 import tempfile
+from time import perf_counter
 from pathlib import Path
+from unittest.mock import patch
 import mido
 import numpy as np
 spec=importlib.util.spec_from_file_location('analyzer',Path(__file__).resolve().parents[1]/'analyzer/analyze.py')
@@ -27,6 +29,39 @@ with tempfile.TemporaryDirectory(prefix='cadence-analyzer-acceptance-') as d:
     measures=[dict(measureNumber=1,parts=[dict(notes=[dict(onsetBeat=i,midi=n[2],isRest=False) for i,n in enumerate(exact)])])]
     assert a.pitch_match(exact,measures)==1 and a.pitch_match(wrong,measures)<0.7
     print('Analyzer acceptance: default 120 BPM, DTW, rubato, duration thresholds, cross format, exact note mismatch passed')
+    # Optional score analysis must preserve telemetry and successful baseline alignment.
+    request=dict(path=str(base),fileType='midi',baselinePath=str(base))
+    core=a.analyze(request)
+    assert core['comparability']=='full' and core['alignment']['reason']=='aligned',core
+    assert core['telemetry']['duration']==16 and core['telemetry']['noteCount']==32 and core['telemetry']['ioiCv']==0,core
+    for malformed in [None,42,'invalid',{'parts':[]},[dict(parts=[dict(notes=[dict(midi=60)])])]]:
+        result=a.analyze(dict(request,scoreCoverage='full_musicxml',scoreMeasures=malformed))
+        assert result['telemetry']['pitchMatchRate'] is None,result
+        assert result==core,(malformed,result)
+    with patch.object(a,'pitch_match',side_effect=RuntimeError('matching failed')):
+        result=a.analyze(dict(request,scoreCoverage='full_musicxml',scoreMeasures=[]))
+    assert result==core,result
+    score=[dict(parts=[dict(notes=[dict(onsetBeat=n[1],midi=n[2]) for n in notes])])]
+    assert a.analyze(dict(request,scoreCoverage='full_musicxml',scoreMeasures=score))['telemetry']['pitchMatchRate']==1
+    print('Optional pitch matching failures preserve core telemetry and alignment passed')
+# Reject excessive DP work before allocating any DP rows, even below the axis cap.
+for count in [2000,2500,12000]:
+    notes=[(0,i,60,80) for i in range(count)]
+    measures=[dict(parts=[dict(notes=[dict(onsetBeat=i,midi=60) for i in range(count)])])]
+    assert count<=12000 and count*count>a.MAX_PITCH_MATCH_WORK
+    started=perf_counter()
+    with patch.object(a.np,'zeros',side_effect=AssertionError('DP row allocated over budget')):
+        assert a.pitch_match(notes,measures) is None
+    assert perf_counter()-started<1,'Over-budget pitch matching did not return promptly'
+assert a.pitch_match([],measures) is None
+assert a.pitch_match(notes,[]) is None
+with patch.object(a,'MAX_PITCH_MATCH_WORK',len(exact)*len(exact)):
+    assert a.pitch_match(exact,[dict(parts=[dict(notes=[dict(onsetBeat=n[1],midi=n[2]) for n in exact])])])==1
+# A normal long take remains within budget and retains exact pitch accuracy.
+notes=[(0,i,60+i%12,80) for i in range(1400)]
+measures=[dict(parts=[dict(notes=[dict(onsetBeat=n[1],midi=n[2]) for n in notes])])]
+assert a.pitch_match(notes,measures)==1
+print('Pitch matching work budget and normal 1400-note take passed')
 # Test the exact inclusive DTW and duration-ratio gates for both formats.
 original_midi,original_mp3,original_dtw=a.midi_features,a.mp3_features,a.dtw_similarity
 for kind,threshold in [('midi',0.72),('mp3',0.70)]:

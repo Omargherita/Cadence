@@ -10,6 +10,9 @@ import mido
 from scipy.spatial.distance import cdist
 
 
+MAX_PITCH_MATCH_WORK = 2_000_000
+
+
 def midi_features(path):
     midi = mido.MidiFile(path)
     if midi.type not in (0, 1):
@@ -133,7 +136,7 @@ def pitch_match(notes, measures):
     actual=[n[2] for n in sorted(notes,key=lambda n:(n[1],n[2]))]
     if not target or not actual:
         return None
-    if len(target)>12000 or len(actual)>12000:
+    if len(target)>12000 or len(actual)>12000 or len(target)*len(actual)>MAX_PITCH_MATCH_WORK:
         return None
     # LCS scores exact MIDI pitch while accounting for omissions/insertions.
     previous=np.zeros(len(target)+1,dtype=np.int32)
@@ -150,7 +153,10 @@ def analyze(request):
     extract=midi_features if kind=='midi' else mp3_features
     telemetry,features,notes=extract(request['path'])
     if kind=='midi' and request.get('scoreCoverage')=='full_musicxml':
-        telemetry['pitchMatchRate']=pitch_match(notes,request.get('scoreMeasures',[]))
+        try:
+            telemetry['pitchMatchRate']=pitch_match(notes,request.get('scoreMeasures') or [])
+        except Exception:
+            telemetry['pitchMatchRate']=None
     alignment=dict(similarity=None,durationRatio=None,reason='first_eligible_take')
     sufficient=telemetry['noteCount']>=5 and telemetry['duration']>=3
     comparability='baseline' if sufficient else 'inconclusive'

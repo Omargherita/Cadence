@@ -40,32 +40,45 @@ export function saveTask(
     const old = db.prepare("SELECT * FROM tasks WHERE id=?").get(id) as
       Task | undefined;
     const at = now();
-    const today = DateTime.utc().setZone(tz).toISODate()!;
+    const instant = DateTime.utc();
+    const today = instant.setZone(tz).toISODate()!;
     const date =
       input.plannedDate === undefined
-        ? (old?.planned_date ?? today)
+        ? (old ? (old.planned_date ?? null) : today)
         : input.plannedDate;
     if (date && !DateTime.fromISO(date).isValid)
       throw new Error("Invalid planned date");
+    if ((old?.planned_date && old.planned_date < today) || (date && date < today))
+      throw new Error("Past days cannot be edited");
+    const finished = input.status
+      ? input.status === "finished"
+      : input.finished;
+    const boardStatus = finished
+      ? "finished"
+      : (input.status ??
+        (old?.board_status === "active" ? "active" : "todo"));
+    const isFrozen = (day: string) =>
+      weekAt(DateTime.fromISO(day, { zone: tz }), tz).start <= instant;
+    // Check the source as well as the destination so moving a task cannot
+    // bypass the permissions of its existing day.
     if (
       old?.planned_date &&
-      old.planned_date !== date &&
-      weekAt(DateTime.fromISO(old.planned_date, { zone: tz }), tz).start <=
-        DateTime.utc()
+      isFrozen(old.planned_date) &&
+      (old.planned_date !== date ||
+        (old.planned_date > today &&
+          (input.title !== old.title ||
+            input.canceled !== !!old.canceled_at ||
+            finished !== !!old.finished ||
+            boardStatus !== old.board_status)))
     )
       throw new Error(
         "The weekly plan is frozen; cancel or reopen today's task instead",
       );
-    if (date && date < today) throw new Error("Past days cannot be edited");
-    const planFrozen = date
-      ? weekAt(DateTime.fromISO(date, { zone: tz }), tz).start <= DateTime.utc()
-      : true;
     if (
-      old &&
       date &&
       date > today &&
-      planFrozen &&
-      (input.title !== old.title || input.canceled !== !!old.canceled_at)
+      isFrozen(date) &&
+      (!old || old.planned_date !== date)
     )
       throw new Error("The weekly plan is frozen at Saturday 00:00 Asia/Amman");
     if (
@@ -76,9 +89,6 @@ export function saveTask(
       throw new Error(
         "Future days can be planned; progress changes are available on the day",
       );
-    const finished = input.status
-      ? input.status === "finished"
-      : input.finished;
     const task: Task = {
       id,
       title: input.title,
@@ -88,10 +98,7 @@ export function saveTask(
       created_at: old?.created_at ?? at,
       updated_at: at,
       planned_date: date,
-      board_status: finished
-        ? "finished"
-        : (input.status ??
-          (old?.board_status === "active" ? "active" : "todo")),
+      board_status: boardStatus,
     };
     db.prepare(
       `INSERT INTO tasks(id,title,finished,completed_at,canceled_at,created_at,updated_at,planned_date,board_status) VALUES(@id,@title,@finished,@completed_at,@canceled_at,@created_at,@updated_at,@planned_date,@board_status) ON CONFLICT(id) DO UPDATE SET title=excluded.title,finished=excluded.finished,completed_at=excluded.completed_at,canceled_at=excluded.canceled_at,updated_at=excluded.updated_at,planned_date=excluded.planned_date,board_status=excluded.board_status`,

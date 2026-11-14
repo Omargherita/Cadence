@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 export class ProcessError extends Error {
   constructor(
     message: string,
@@ -31,6 +32,9 @@ export async function runProcess(
         done = false,
         termination: Error | undefined;
       let killer: NodeJS.Timeout | undefined;
+      const stdoutDecoder = new StringDecoder("utf8");
+      const stderrDecoder = new StringDecoder("utf8");
+      let stdoutBytes = 0, stderrBytes = 0;
       const group = (signal: NodeJS.Signals) => {
         if (child.pid)
           try {
@@ -48,17 +52,19 @@ export async function runProcess(
         options.timeoutMs ?? 120000,
       );
       child.stdout.on("data", (data: Buffer) => {
-        stdout += data.toString();
+        stdoutBytes += data.length;
+        stdout += stdoutDecoder.write(data);
         if (
-          Buffer.byteLength(stdout) + Buffer.byteLength(stderr) >
+          stdoutBytes + stderrBytes >
           (options.maxBytes ?? 4_000_000)
         )
           stop(new ProcessError("Process output limit exceeded"));
       });
       child.stderr.on("data", (data: Buffer) => {
-        stderr += data.toString();
+        stderrBytes += data.length;
+        stderr += stderrDecoder.write(data);
         if (
-          Buffer.byteLength(stdout) + Buffer.byteLength(stderr) >
+          stdoutBytes + stderrBytes >
           (options.maxBytes ?? 4_000_000)
         )
           stop(new ProcessError("Process output limit exceeded"));
@@ -66,6 +72,8 @@ export async function runProcess(
       const finish = (error?: Error) => {
         if (done) return;
         done = true;
+        stdout += stdoutDecoder.end();
+        stderr += stderrDecoder.end();
         clearTimeout(timer);
         if (killer) {
           clearTimeout(killer);
@@ -86,6 +94,9 @@ export async function runProcess(
                 )),
         ),
       );
+      // A CLI may exit or close stdin before consuming a large prompt. Keep
+      // stream errors (including EPIPE) handled and let its exit/timeout decide
+      // the result, so process-group cleanup still runs normally.
       child.stdin.on("error", () => {});
       child.stdin.end(options.input ?? "");
     },

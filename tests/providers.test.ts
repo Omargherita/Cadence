@@ -73,6 +73,101 @@ it("terminates a timed-out detached process group", async () => {
     }),
   ).rejects.toThrow("timed out");
 });
+it.each(["codex", "antigravity", "opencode"] as const)(
+  "preserves a large UTF-8 prompt with bounded argv and structured output for %s",
+  async (name) => {
+    const dir = await mkdtemp(join(tmpdir(), "cadence-large-prompt-"));
+    clean.push(() => rm(dir, { recursive: true, force: true }));
+    const command = join(dir, name), log = join(dir, "payload.json");
+    const prompt = "Score evidence: مرحبا بالعالم\n".repeat(12_000) + "END OF EVIDENCE";
+    expect(Buffer.byteLength(prompt)).toBeGreaterThanOrEqual(200 * 1024);
+    await writeFile(command, `#!/usr/bin/node
+const fs = require('fs');
+const args = process.argv.slice(2), name = ${JSON.stringify(name)};
+const file = name === 'opencode' ? args[args.indexOf('--file') + 1] : undefined;
+const payload = file ? fs.readFileSync(file, 'utf8') : fs.readFileSync(0, 'utf8');
+const schemaFile = name === 'codex' ? args[args.indexOf('--output-schema') + 1] : args[args.indexOf('--json-schema') + 1];
+const schema = file ? JSON.parse(payload.split('Return JSON matching this schema: ').at(-1)) : JSON.parse(fs.readFileSync(schemaFile, 'utf8'));
+fs.writeFileSync(${JSON.stringify(log)}, JSON.stringify({args, payload, file, mode: file ? fs.statSync(file).mode & 0o777 : null, schema, cwd: process.cwd()}));
+const result = {summary:'نتيجة كاملة', score:7};
+if (name === 'codex') fs.writeFileSync(args[args.indexOf('-o') + 1], JSON.stringify(result));
+else if (name === 'antigravity') console.log(JSON.stringify({structured_output:result}));
+else console.log(JSON.stringify({type:'text',part:{type:'text',text:JSON.stringify(result)}}));
+`, { mode: 0o700 });
+    const provider = new CliProvider(name, command);
+    provider.readiness = { installed: true, configured: true, capable: true, lastRun: null };
+    expect(await provider.run(prompt, z.object({ summary: z.string(), score: z.number() })))
+      .toEqual({ summary: "نتيجة كاملة", score: 7 });
+    const record = JSON.parse(await readFile(log, "utf8"));
+    expect(record.args.every((arg: string) => Buffer.byteLength(arg) < 4096)).toBe(true);
+    expect(Buffer.byteLength(record.args.join("\0"))).toBeLessThan(8192);
+    expect(record.schema).toMatchObject({
+      type: "object", required: ["summary", "score"], additionalProperties: false,
+    });
+    if (name === "opencode") {
+      expect(record.payload).toBe(`${prompt}\nReturn JSON matching this schema: ${JSON.stringify(record.schema)}`);
+      expect(record.file).toBe(join(record.cwd, "prompt.md"));
+      expect(record.mode).toBe(0o600);
+    } else {
+      expect(record.payload).toBe(prompt);
+      if (name === "codex") expect(record.args.slice(-2)).toEqual(["--", "-"]);
+      else expect(record.args.slice(0, 2)).toEqual(["-p", "--output-format"]);
+    }
+    await expect(access(record.cwd)).rejects.toThrow();
+    // Returning valid JSON is insufficient: the adapter must enforce the schema.
+    await expect(provider.run(prompt, z.object({ score: z.string() }))).rejects.toThrow();
+    expect(provider.readiness.lastRun?.ok).toBe(false);
+  },
+);
+
+it("preserves Arabic UTF-8 split across stdout and stderr chunks at the exact byte limit", async () => {
+  const stdout = JSON.stringify({ summary: "مرحبا بالعالم" });
+  const stderr = "دليل التقييم";
+  const script = `
+const out = Buffer.from(${JSON.stringify(stdout)}), err = Buffer.from(${JSON.stringify(stderr)});
+let i = 0;
+function emit() {
+  if (i < out.length) process.stdout.write(out.subarray(i, i + 1));
+  if (i < err.length) process.stderr.write(err.subarray(i, i + 1));
+  if (++i < Math.max(out.length, err.length)) setTimeout(emit, 10);
+}
+emit();`;
+  const maxBytes = Buffer.byteLength(stdout) + Buffer.byteLength(stderr);
+  const result = await runProcess(process.execPath, ["-e", script], { maxBytes });
+  expect(result).toEqual({ stdout, stderr });
+  expect(extractJson(result.stdout)).toEqual({ summary: "مرحبا بالعالم" });
+  await expect(runProcess(process.execPath, ["-e", script], { maxBytes: maxBytes - 1 }))
+    .rejects.toThrow("output limit exceeded");
+});
+
+it("flushes incomplete UTF-8 sequences when streams finish", async () => {
+  const result = await runProcess(process.execPath, ["-e", `
+process.stdout.write(Buffer.from([0xd9]));
+process.stderr.write(Buffer.from([0xd8]));`]);
+  expect(result).toEqual({ stdout: "\uFFFD", stderr: "\uFFFD" });
+});
+
+it.each(["stdout", "stderr"])("enforces the default byte limit on %s", async (stream) => {
+  await expect(runProcess(process.execPath, ["-e", `
+process.${stream}.write(Buffer.alloc(4_000_001, 'a'));
+setInterval(() => {}, 1000);`]))
+    .rejects.toThrow("output limit exceeded");
+});
+
+it("handles early stdin closure with a large pending input and a successful exit", async () => {
+  const result = await runProcess(process.execPath, ["-e", `
+require('fs').closeSync(0);
+setTimeout(() => console.log('finished'), 50);`], { input: "x".repeat(8_000_000) });
+  expect(result.stdout).toBe("finished\n");
+});
+
+it("preserves nonzero exit errors after early stdin closure", async () => {
+  await expect(runProcess(process.execPath, ["-e", `
+require('fs').closeSync(0);
+setTimeout(() => { console.error('rejected input'); process.exit(3); }, 50);`], {
+    input: "x".repeat(8_000_000),
+  })).rejects.toThrow("exited 3: rejected input");
+});
 it.skipIf(process.env.CADENCE_RUN_CLI_INTEGRATION !== "1")(
   "performs live Codex image inspection with a strict schema",
   async () => {

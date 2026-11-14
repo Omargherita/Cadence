@@ -81,7 +81,7 @@ export class CliProvider {
                 "--add-dir",
                 "--disable-slash-commands",
               ]
-            : ["--format", "--standalone"];
+            : ["--format", "--standalone", "--file"];
       this.readiness.capable = required.every((flag) => help.includes(flag));
       if (!this.readiness.capable)
         this.readiness.error = "Installed CLI is missing required flags";
@@ -181,12 +181,11 @@ export class CliProvider {
           output,
           ...images.flatMap((i) => ["-i", i]),
           "--",
-          prompt,
+          "-",
         ];
       else if (this.name === "antigravity")
         args = [
           "-p",
-          prompt,
           "--output-format",
           "json",
           "--json-schema",
@@ -199,6 +198,12 @@ export class CliProvider {
         ];
       else {
         const configFile = join(cwd, "opencode.json");
+        const promptFile = join(cwd, "prompt.md");
+        await writeFile(
+          promptFile,
+          `${prompt}\nReturn JSON matching this schema: ${JSON.stringify(strictSchema(z.toJSONSchema(schema)))}`,
+          { mode: 0o600 },
+        );
         await writeFile(
           configFile,
           JSON.stringify({
@@ -213,13 +218,16 @@ export class CliProvider {
           "--standalone",
           "--format",
           "json",
-          `${prompt}\nReturn JSON matching this schema: ${JSON.stringify(strictSchema(z.toJSONSchema(schema)))}`,
+          "--file",
+          promptFile,
+          "Follow the instructions in the attached prompt.md and return the requested JSON.",
         ];
       }
       const result = await runProcess(this.command, args, {
         cwd,
         timeoutMs: 180000,
         env,
+        input: this.name === "opencode" ? undefined : prompt,
       });
       let raw: unknown;
       if (this.name === "codex") {

@@ -18,7 +18,7 @@ it("resolves OpenCode override, home fallback and PATH, probes configured creden
   expect(resolveOpenCode({}, dir)).toBe("opencode");
   await writeFile(
     command,
-    '#!/bin/sh\nif [ "$1" = "run" ] && [ "$2" = "--help" ]; then echo "--format --standalone"; elif [ "$1" = "auth" ]; then echo "1 credential: oauth connected"; else echo \'{"type":"text","part":{"type":"text","text":"{\\"ok\\":true}"}}\'; fi\n',
+    '#!/bin/sh\nif [ "$1" = "run" ] && [ "$2" = "--help" ]; then echo "--format --standalone --file"; elif [ "$1" = "auth" ]; then echo "1 credential: oauth connected"; else echo \'{"type":"text","part":{"type":"text","text":"{\\"ok\\":true}"}}\'; fi\n',
     { mode: 0o700 },
   );
   expect(resolveOpenCode({}, dir)).toBe(command);
@@ -89,7 +89,7 @@ it("runs Antigravity with structured output in plan sandbox mode and records fai
   await expect(p.run("fail", z.object({ ok: z.boolean() }))).rejects.toThrow();
   expect(p.readiness.lastRun?.ok).toBe(false);
 });
-it("kills a descendant in the detached process group on timeout", async () => {
+it("kills a SIGTERM-resistant detached process group after stdin closes and timeout expires", async () => {
   const dir = await mkdtemp(join(tmpdir(), "cadence-group-"));
   dirs.push(dir);
   const file = join(dir, "pid");
@@ -98,17 +98,19 @@ it("kills a descendant in the detached process group on timeout", async () => {
       process.execPath,
       [
         "-e",
-        `const {spawn}=require('child_process');const fs=require('fs');const c=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});fs.writeFileSync(${JSON.stringify(file)},String(c.pid));setInterval(()=>{},1000);`,
+        `const {spawn}=require('child_process');const fs=require('fs');fs.closeSync(0);process.on('SIGTERM',()=>{});const c=spawn(process.execPath,['-e',"process.on('SIGTERM',()=>{});setInterval(()=>{},1000)"],{stdio:'ignore'});fs.writeFileSync(${JSON.stringify(file)},JSON.stringify([process.pid,c.pid]));setInterval(()=>{},1000);`,
       ],
-      { timeoutMs: 300 },
+      { timeoutMs: 300, input: "x".repeat(8_000_000) },
     ),
   ).rejects.toThrow("timed out");
-  const pid = Number(await readFile(file, "utf8"));
-  try {
-    const stat = await readFile(`/proc/${pid}/stat`, "utf8");
-    expect(stat.split(" ")[2]).toBe("Z");
-  } catch (e) {
-    expect((e as NodeJS.ErrnoException).code).toBe("ENOENT");
+  const pids: number[] = JSON.parse(await readFile(file, "utf8"));
+  for (const pid of pids) {
+    try {
+      const stat = await readFile(`/proc/${pid}/stat`, "utf8");
+      expect(stat.split(" ")[2]).toBe("Z");
+    } catch (e) {
+      expect((e as NodeJS.ErrnoException).code).toBe("ENOENT");
+    }
   }
 });
 it.each([
@@ -125,7 +127,7 @@ it.each([
   await writeFile(command,
     `#!/usr/bin/node
 const args = process.argv.slice(2);
-if (args[0] === "run") console.log("--format --standalone");
+if (args[0] === "run") console.log("--format --standalone --file");
 else if (args[0] === "auth") console.log(${JSON.stringify(auth)});
 else if (args[0] === "models") console.log(${JSON.stringify(models)});
 `, { mode: 0o700 });
@@ -134,11 +136,11 @@ else if (args[0] === "models") console.log(${JSON.stringify(models)});
   });
 });
 
-it("rejects OpenCode installations without standalone execution", async () => {
+it.each(["--format --file", "--format --standalone"])("rejects OpenCode installations with incomplete flags: %s", async (flags) => {
   const dir = await mkdtemp(join(tmpdir(), "cadence-opencode-legacy-"));
   dirs.push(dir);
   const command = join(dir, "opencode");
-  await writeFile(command, '#!/bin/sh\necho "--format --auto"\n', { mode: 0o700 });
+  await writeFile(command, `#!/bin/sh\necho "${flags}"\n`, { mode: 0o700 });
   vi.stubEnv("CADENCE_CONFIGURED_PROVIDERS", "opencode");
   const provider = new CliProvider("opencode", command);
   expect(await provider.probe()).toMatchObject({
@@ -164,7 +166,7 @@ const fs = require('fs');
 const args = process.argv.slice(2), env = process.env;
 const config = env.OPENCODE_CONFIG ? JSON.parse(fs.readFileSync(env.OPENCODE_CONFIG, 'utf8')) : null;
 fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({args, env, config, cwd:process.cwd()}) + '\\n');
-if (args.includes('--help')) console.log('--format --standalone');
+if (args.includes('--help')) console.log('--format --standalone --file');
 else if (args[0] === 'auth') console.log('No authenticated integrations');
 else if (args[0] === 'models') console.log('opencode/beam-free');
 else {

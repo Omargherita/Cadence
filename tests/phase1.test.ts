@@ -9,6 +9,7 @@ import JSZip from "jszip";
 import { buildApp } from "../server/app.js";
 import { openDb, now } from "../server/db/index.js";
 import { config } from "../server/config.js";
+import { classifyHttpError } from "../server/errors.js";
 import {
   eligibleMutation,
   type Evidence,
@@ -79,6 +80,22 @@ const change = (
   category: Mutation["category"],
 ): Mutation => ({ action, facet, category, text: "Measured feedback" });
 describe("Phase 1 invariants", () => {
+  it("classifies only exact legacy domain errors and keeps infrastructure details private", () => {
+    for (const message of ["Invalid planned date", "Invalid preview pages", "Unsafe XML",
+      "Week must start on Saturday", "Baseline is frozen at week start",
+      "No configured teacher providers", "Codex visual inspection unavailable"])
+      expect(classifyHttpError(new Error(message))).toEqual({ statusCode: 400, message });
+    for (const message of ["Piece not found", "Take not found"])
+      expect(classifyHttpError(new Error(message))).toEqual({ statusCode: 404, message });
+    for (const error of [new Error("Unexpected internal failure"),
+      new TypeError("Invalid planned date"), new SyntaxError("Invalid XML"),
+      Object.assign(new Error("Invalid planned date"), { code: "SQLITE_ERROR" }),
+      Object.assign(new Error("Invalid planned date"), { statusCode: 500 }),
+      Object.assign(new Error("Invalid planned date"), { statusCode: 400.5 }),
+      Object.assign(new Error("Invalid planned date"), { statusCode: "400" }),
+      "private failure", null])
+      expect(classifyHttpError(error)).toEqual({ statusCode: 500, message: "Internal server error" });
+  });
   it("guards old and unversioned mutations before multipart handling, and retires caches", async () => {
     const dir = await mkdtemp(join(tmpdir(), "cadence-http-"));
     clean.push(() => rm(dir, { recursive: true, force: true }));

@@ -1,3 +1,5 @@
+import { isIP } from "node:net";
+import { classifyHttpError, HttpError } from "./errors.js";
 import { randomUUID } from "node:crypto";
 import Fastify, { type FastifyRequest } from "fastify";
 import multipart from "@fastify/multipart";
@@ -65,6 +67,23 @@ export async function buildApp(
     const app = Fastify({ logger: true, bodyLimit: 30_000_000 });
     // Runs before parsing, multipart consumption, static dispatch, or any handler.
     app.addHook("onRequest", async (request, reply) => {
+      const host = parseHost(request.headers.host);
+      const address = app.server.address();
+      const listeningPort = address && typeof address === "object"
+        ? String(address.port) : undefined;
+      if (!host || !trustedHost(host, cfg, listeningPort) ||
+          hasDuplicateHeader(request, "host"))
+        return reply.code(403).send({ error: "Untrusted Host" });
+      if (!["GET", "HEAD", "OPTIONS"].includes(request.method)) {
+        const site = request.headers["sec-fetch-site"];
+        if (hasDuplicateHeader(request, "sec-fetch-site") ||
+            (site !== undefined && site !== "same-origin" && site !== "none"))
+          return reply.code(403).send({ error: "Cross-origin mutation forbidden" });
+        const origin = request.headers.origin;
+        if (hasDuplicateHeader(request, "origin") ||
+            (origin !== undefined && !sameOrigin(origin, host)))
+          return reply.code(403).send({ error: "Cross-origin mutation forbidden" });
+      }
       let path: string;
       try {
         path = decodeURIComponent((request.raw.url ?? "").split("?")[0]!);
@@ -117,10 +136,9 @@ export async function buildApp(
     const takeWorker = new TakeWorker(db, cfg, media, previews, takes, teacher);
     takeWorker.recover();
     app.setErrorHandler((error, request, reply) => {
-      const e = error as Error & { statusCode?: number };
-      const code = error instanceof z.ZodError ? 400 : (e.statusCode ?? 400);
+      const { statusCode, message } = classifyHttpError(error);
       request.log.error(error);
-      reply.code(code).send({ error: e.message });
+      reply.code(statusCode).send({ error: message });
     });
     app.get("/sw.js", async (_req, reply) =>
       reply
@@ -168,7 +186,7 @@ export async function buildApp(
             .get(id) as Task | undefined,
       );
       if (selected.some((t) => !t))
-        throw new Error("Baseline contains missing or ineligible task");
+        throw new HttpError(400, "Baseline contains missing or ineligible task");
       editFutureBaseline(db, week, selected as Task[], cfg.tz);
       return { ok: true };
     });
@@ -177,7 +195,7 @@ export async function buildApp(
       const { weekStart } = z.object({ weekStart: z.string() }).parse(req.body);
       const bounds = weekBounds(weekStart, cfg.tz);
       if (bounds.start > DateTime.utc())
-        throw new Error("Cannot report a future week");
+        throw new HttpError(400, "Cannot report a future week");
       return reply.code(202).send({ id: reports.enqueue(weekStart, "manual") });
     });
     app.post("/api/v2/reports/:id/read", async (req) => ({
@@ -312,7 +330,7 @@ export async function buildApp(
       if (!piano.get(id))
         return reply.code(404).send({ error: "Piece not found" });
       const { fields, file } = await parseUpload(req);
-      if (!file) throw new Error("Take file required");
+      if (!file) throw new HttpError(400, "Take file required");
       const ext = extname(file.filename).toLowerCase();
       const type =
         ext === ".mid" || ext === ".midi"
@@ -486,13 +504,71 @@ async function parseUpload(req: FastifyRequest) {
   for await (const part of req.parts()) {
     if (part.type === "file") {
       const data = await part.toBuffer();
-      if (part.file.truncated) throw new Error("Upload too large");
+      if (part.file.truncated) throw new HttpError(413, "Upload too large");
       file = { filename: part.filename, data };
     } else {
       if (typeof part.value !== "string")
-        throw new Error("Invalid upload field");
+        throw new HttpError(400, "Invalid upload field");
       fields[part.fieldname] = part.value;
     }
   }
   return { fields, file };
+}
+
+type Host = { hostname: string; port?: string };
+
+// Parse authorities without URL's permissive whitespace, credentials, and path normalization.
+function parseHost(value: unknown): Host | undefined {
+  if (typeof value !== "string" || !value || /[\s,@/\\?#]/.test(value)) return;
+  const match = /^(\[[^\]]+\]|[^:]+)(?::([0-9]+))?$/.exec(value);
+  if (!match) return;
+  const hostname = match[1]!.toLowerCase();
+  if (hostname.startsWith("[")) {
+    if (isIP(hostname.slice(1, -1)) !== 6) return;
+  } else if (!isIP(hostname)) {
+    if (hostname.length > 253 || /^[0-9.]+$/.test(hostname) ||
+        !hostname.split(".").every((label) =>
+          /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) return;
+  }
+  const port = match[2];
+  if (port !== undefined && (Number(port) < 1 || Number(port) > 65535)) return;
+  return { hostname, port: port === undefined ? undefined : String(Number(port)) };
+}
+
+function trustedHost(host: Host, cfg: Config, listeningPort?: string) {
+  if (cfg.allowedHosts.some((entry) => {
+    const allowed = parseHost(entry);
+    return allowed && allowed.hostname === host.hostname &&
+      (allowed.port === undefined || allowed.port === host.port);
+  })) return true;
+  const configured = parseHost(isIP(cfg.host) === 6 ? `[${cfg.host}]` : cfg.host)?.hostname;
+  const loopbacks = ["127.0.0.1", "localhost", "[::1]"];
+  return (host.hostname === configured ||
+      (configured !== undefined && loopbacks.includes(configured) && loopbacks.includes(host.hostname))) &&
+    (host.port === undefined || host.port === String(cfg.port) ||
+      host.port === listeningPort || (host.hostname === "localhost" && host.port === "80"));
+}
+
+function sameOrigin(value: unknown, host: Host) {
+  if (typeof value !== "string") return false;
+  const match = /^https?:\/\/([^/\s?#]+)\/?$/i.exec(value);
+  if (!match || !parseHost(match[1])) return false;
+  try {
+    const origin = new URL(value);
+    if (origin.username || origin.password ||
+        !["http:", "https:"].includes(origin.protocol)) return false;
+    const authority = parseHost(origin.host);
+    const defaultPort = origin.protocol === "https:" ? "443" : "80";
+    return authority?.hostname === host.hostname &&
+      (authority.port ?? defaultPort) === (host.port ?? defaultPort);
+  } catch {
+    return false;
+  }
+}
+
+function hasDuplicateHeader(request: FastifyRequest, name: string) {
+  let count = 0;
+  for (let i = 0; i < request.raw.rawHeaders.length; i += 2)
+    if (request.raw.rawHeaders[i]!.toLowerCase() === name) count++;
+  return count > 1;
 }

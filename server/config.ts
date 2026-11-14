@@ -18,6 +18,10 @@ export function config(env: NodeJS.ProcessEnv = process.env) {
     tz: env.CADENCE_TZ ?? "Asia/Amman",
     port: Number(env.CADENCE_PORT ?? 5006),
     host: env.CADENCE_HOST ?? "127.0.0.1",
+    allowedHosts: (env.CADENCE_ALLOWED_HOSTS ?? "")
+      .split(",")
+      .map((host) => host.trim())
+      .filter(Boolean),
     analyzer: resolve("analyzer/analyze.py"),
     clientDir: resolve("client/dist"),
   };

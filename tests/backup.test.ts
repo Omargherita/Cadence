@@ -5,6 +5,7 @@ import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, uti
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import Database from "better-sqlite3";
+import sharp from "sharp";
 import { openDb } from "../server/db/index.js";
 import { buildApp } from "../server/app.js";
 import { config } from "../server/config.js";
@@ -258,4 +259,236 @@ it("serializes concurrent backup executions and publishes separate complete bund
     verifyDb(join(dest, "app.db"));
     expect(await readFile(join(dest, "media", rel), "utf8")).toBe(rel);
   }
+});
+
+const restoreScript = resolve("scripts/restore-db.sh");
+async function restore(dir: string, args: string[], overrides: Record<string, string> = {}) {
+  try {
+    const result = await exec("bash", [restoreScript, ...args], {
+      env: { ...process.env, CADENCE_DATA_DIR: dir, ...overrides }, timeout: 15_000,
+    });
+    return { ...result, code: 0 };
+  } catch (error) {
+    const result = error as { stdout: string; stderr: string; code: number };
+    return { stdout: result.stdout, stderr: result.stderr, code: result.code };
+  }
+}
+const restoredPiece = "11111111-1111-4111-8111-111111111111";
+const restoredAsset = "22222222-2222-4222-8222-222222222222";
+async function restoreFixture() {
+  const { dir, db } = await fixture();
+  db.prepare("INSERT INTO media_assets VALUES(?, 'sheets/restored.pdf', 'ready', 'sheet', '2026-01-01')").run(restoredAsset);
+  db.prepare("INSERT INTO pieces(id,title,file_type,sheet_asset_id,page_count,preview_status,created_at) VALUES(?,'Restored study','pdf',?,1,'initial_ready','2026-01-01')").run(restoredPiece, restoredAsset);
+  db.prepare("INSERT INTO piece_preview_pages VALUES(?,1,?,'ready')").run(restoredPiece, `sheet-previews/${restoredPiece}/page-1.png`);
+  await file(dir, "sheets/restored.pdf", "restored score");
+  const previewPath = await file(dir, `sheet-previews/${restoredPiece}/page-1.png`);
+  await sharp({ create: { width: 8, height: 8, channels: 3, background: "white" } }).png().toFile(previewPath);
+  expect((await run(dir)).code).toBe(0);
+  const source = await bundle(join(dir, "backups"));
+  db.close();
+  return { dir, source };
+}
+async function liveSnapshot(dir: string) {
+  async function tree(path: string): Promise<Record<string, string>> {
+    const result: Record<string, string> = {};
+    for (const name of (await readdir(path)).sort()) {
+      const full = join(path, name);
+      const info = await lstat(full);
+      if (info.isDirectory()) {
+        result[`${name}/`] = "directory";
+        for (const [key, value] of Object.entries(await tree(full))) result[`${name}/${key}`] = value;
+      } else result[name] = (await readFile(full)).toString("base64");
+    }
+    return result;
+  }
+  return { db: await tree(join(dir, "db")), media: await tree(join(dir, "media")) };
+}
+
+it("round-trips an offline bundle, archives the prior WAL/SHM and media, and serves restored routes", async () => {
+  const { dir, source } = await restoreFixture();
+  const live = new Database(join(dir, "db/app.db"));
+  live.prepare("UPDATE pieces SET title='Mutated study'").run();
+  live.close();
+  await file(dir, "sheets/restored.pdf", "mutated score");
+  await file(dir, "takes/new.mid", "new take");
+  await writeFile(join(dir, "db/app.db-wal"), "stale WAL");
+  await writeFile(join(dir, "db/app.db-shm"), "stale SHM");
+  const before = await liveSnapshot(dir);
+  await writeFile(join(dir, ".runtime.lock"), "");
+  const lockInode = await stat(join(dir, ".runtime.lock"));
+  const result = await restore(dir, [source]);
+  expect(result.code, result.stderr).toBe(0);
+  expect(result.stdout).toContain(`Restored bundle: ${source}`);
+  expect(result.stdout).toContain(`Target data directory: ${dir}`);
+  const archives = await readdir(join(dir, "restore-archives"));
+  expect(archives).toHaveLength(1);
+  expect(archives[0]).toMatch(/^pre-restore-\d{8}T\d{6}Z-[A-Za-z0-9]{8}$/);
+  const archive = join(dir, "restore-archives", archives[0]!);
+  expect(result.stdout).toContain(archive);
+  expect(await liveSnapshot(archive)).toEqual(before);
+  expect(await readdir(join(dir, "db"))).toEqual(["app.db"]);
+  verifyDb(join(dir, "db/app.db"));
+  const system = await buildApp({ cfg: config({ CADENCE_DATA_DIR: dir }), workers: false, probeProviders: false });
+  cleanup.push(() => system.app.close());
+  await system.app.ready();
+  const piece = await system.app.inject({ method: "GET", url: `/api/v2/pieces/${restoredPiece}` });
+  expect(piece.statusCode).toBe(200);
+  expect(piece.json().title).toBe("Restored study");
+  const media = await system.app.inject({ method: "GET", url: `/api/v2/media/${restoredAsset}` });
+  expect(media.statusCode).toBe(200);
+  expect(media.body).toBe("restored score");
+  const preview = await system.app.inject({ method: "GET", url: `/api/v2/pieces/${restoredPiece}/previews/1` });
+  expect(preview.statusCode).toBe(200);
+  expect(preview.rawPayload).toEqual(await readFile(join(source, "media", `sheet-previews/${restoredPiece}/page-1.png`)));
+  expect((await system.app.inject({ method: "GET", url: "/api/v2/pieces" })).statusCode).toBe(200);
+  expect((await stat(join(dir, ".runtime.lock"))).ino).toBe(lockInode.ino);
+});
+
+it("refuses restore immediately while buildApp holds the canonical runtime lock", async () => {
+  const { dir, source } = await restoreFixture();
+  const system = await buildApp({ cfg: config({ CADENCE_DATA_DIR: dir }), workers: false, probeProviders: false });
+  cleanup.push(() => system.app.close());
+  await system.app.ready();
+  const alias = join(await root(), "alias");
+  await symlink(dir, alias);
+  const before = await liveSnapshot(dir);
+  const lock = await stat(join(dir, ".runtime.lock"));
+  const result = await restore(alias, [source]);
+  expect(result.code).not.toBe(0);
+  expect(result.stderr).toContain("stop cadence.service");
+  expect(await liveSnapshot(dir)).toEqual(before);
+  expect((await stat(join(dir, ".runtime.lock"))).ino).toBe(lock.ino);
+  expect(await entries(join(dir, "restore-archives"))).toEqual([]);
+});
+
+it.each(["missing", "corrupt", "foreign-key", "missing-media", "unsafe-path", "newline", "nul", "symlink-file", "symlink-parent", "symlink-media", "symlink-db", "symlink-bundle"])("rejects %s bundles without touching live DB or media", async (mode) => {
+  const { dir, source } = await restoreFixture();
+  let input = source;
+  if (mode === "missing") input = join(source, "absent");
+  if (mode === "corrupt") await writeFile(join(source, "app.db"), "not a database");
+  if (["foreign-key", "unsafe-path", "newline", "nul"].includes(mode)) {
+    const db = new Database(join(source, "app.db"));
+    db.pragma("foreign_keys = OFF");
+    if (mode === "foreign-key") db.prepare("INSERT INTO piece_preview_pages VALUES('absent',1,'sheet-previews/absent.png','ready')").run();
+    else db.prepare("UPDATE media_assets SET relative_path=?").run(mode === "newline" ? "sheets/a\nb" : mode === "nul" ? "sheets/a\0b" : "sheets/../outside");
+    db.close();
+  }
+  if (mode === "missing-media") await rm(join(source, "media/sheets/restored.pdf"));
+  if (mode === "symlink-file") {
+    await rm(join(source, "media/sheets/restored.pdf"));
+    await symlink(join(dir, "media/sheets/restored.pdf"), join(source, "media/sheets/restored.pdf"));
+  }
+  if (mode === "symlink-parent") {
+    await rm(join(source, "media/sheets"), { recursive: true });
+    await symlink(join(dir, "media/sheets"), join(source, "media/sheets"));
+  }
+  if (mode === "symlink-media") {
+    await rm(join(source, "media"), { recursive: true });
+    await symlink(join(dir, "media"), join(source, "media"));
+  }
+  if (mode === "symlink-db") {
+    await rm(join(source, "app.db"));
+    await symlink(join(dir, "db/app.db"), join(source, "app.db"));
+  }
+  if (mode === "symlink-bundle") {
+    input = join(await root(), "linked-bundle");
+    await symlink(source, input);
+  }
+  const before = await liveSnapshot(dir);
+  const result = await restore(dir, [input]);
+  expect(result.code, mode).not.toBe(0);
+  expect(await liveSnapshot(dir)).toEqual(before);
+  expect(await entries(join(dir, "restore-archives"))).toEqual([]);
+  expect((await readdir(dir)).filter((name) => name.startsWith(".restore-staging-"))).toEqual([]);
+});
+
+it("restores into an empty data directory, preserves metadata, and excludes abandoned media", async () => {
+  const { source } = await restoreFixture();
+  await file(source, "takes/.staging-leftover", "partial");
+  await file(source, "takes/.staging-dir/partial", "partial");
+  await file(source, ".orphans/old/sheets/score.pdf", "old");
+  await chmod(join(source, "media/sheets/restored.pdf"), 0o640);
+  await utimes(join(source, "media/sheets/restored.pdf"), 1_700_000_000, 1_700_000_000);
+  const dir = join(await root(), "new-data");
+  const result = await restore(dir, [source]);
+  expect(result.code, result.stderr).toBe(0);
+  expect(result.stdout).not.toContain("Pre-restore archive:");
+  expect((await readdir(join(dir, "media"))).sort()).toEqual(["sheet-previews", "sheets", "takes"]);
+  expect(await readdir(join(dir, "media/takes"))).toEqual([]);
+  expect(await readFile(join(dir, "media/sheets/restored.pdf"), "utf8")).toBe("restored score");
+  expect((await stat(join(dir, "media/sheets/restored.pdf"))).mode & 0o777).toBe(0o640);
+  expect((await stat(join(dir, "media/sheets/restored.pdf"))).mtimeMs).toBe(1_700_000_000_000);
+  expect(await readdir(join(dir, "db"))).toEqual(["app.db"]);
+  verifyDb(join(dir, "db/app.db"));
+});
+
+it.each([[], ["a", "b"]])("rejects invalid restore argument count %j", async (...args) => {
+  const result = await restore(await root(), args);
+  expect(result.code).not.toBe(0);
+  expect(result.stderr).toContain("Usage:");
+});
+it.each(["", "relative/path", "/tmp/~data"])("rejects invalid restore data directory %j", async (dir) => {
+  const { source } = await restoreFixture();
+  const result = await restore(dir, [source]);
+  expect(result.code).not.toBe(0);
+  expect(result.stderr).toContain("CADENCE_DATA_DIR");
+});
+
+it("rolls back both live directories if installing staged media fails", async () => {
+  const { dir, source } = await restoreFixture();
+  await file(dir, "takes/live.mid", "prior media");
+  await writeFile(join(dir, "db/app.db-wal"), "prior WAL");
+  await writeFile(join(dir, "db/app.db-shm"), "prior SHM");
+  const before = await liveSnapshot(dir);
+  const bin = join(await root(), "bin");
+  await mkdir(bin);
+  const mv = (await exec("which", ["mv"])).stdout.trim();
+  await writeFile(join(bin, "mv"), `#!/usr/bin/env bash
+for arg in "$@"; do
+  if [[ "$arg" == *'/.restore-staging-'*'/media' ]]; then
+    echo 'Injected media install failure' >&2
+    exit 1
+  fi
+done
+exec "$REAL_MV" "$@"
+`, { mode: 0o700 });
+  const result = await restore(dir, [source], { PATH: `${bin}:${process.env.PATH}`, REAL_MV: mv });
+  expect(result.code).not.toBe(0);
+  expect(result.stderr).toContain("Injected media install failure");
+  expect(await liveSnapshot(dir)).toEqual(before);
+});
+
+it.each(["", "takes/", "/etc/passwd", "../outside", "takes//file", "takes/./file", "takes/.staging-file", "takes/.staging-dir/file", "takes/.orphans/file", "other/file", "takes/file\rextra", "takes/file\textra", "takes/file\\extra"])("rejects unsafe restore manifest path %j", async (rel) => {
+  const { dir, source } = await restoreFixture();
+  const db = new Database(join(source, "app.db"));
+  db.prepare("UPDATE media_assets SET relative_path=?").run(rel);
+  db.close();
+  const before = await liveSnapshot(dir);
+  const result = await restore(dir, [source]);
+  expect(result.code).not.toBe(0);
+  expect(result.stderr).toContain("Unsafe");
+  expect(await liveSnapshot(dir)).toEqual(before);
+});
+
+it.each(["db", "media"])("rejects a symlinked live %s directory", async (name) => {
+  const { dir, source } = await restoreFixture();
+  const target = await root();
+  await rm(join(dir, name), { recursive: true });
+  await symlink(target, join(dir, name));
+  const result = await restore(dir, [source]);
+  expect(result.code).not.toBe(0);
+  expect(result.stderr).toContain(`Unsafe live ${name}: symlink`);
+  expect((await lstat(join(dir, name))).isSymbolicLink()).toBe(true);
+  expect(await readdir(target)).toEqual([]);
+});
+
+it("rejects a bundle symlink disguised with trailing slash and dot components", async () => {
+  const { dir, source } = await restoreFixture();
+  const linked = join(await root(), "bundle");
+  await symlink(source, linked);
+  const before = await liveSnapshot(dir);
+  const result = await restore(dir, [`${linked}//./`]);
+  expect(result.code).not.toBe(0);
+  expect(result.stderr).toContain("not a symlink");
+  expect(await liveSnapshot(dir)).toEqual(before);
 });

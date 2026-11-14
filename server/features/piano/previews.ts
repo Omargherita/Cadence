@@ -61,7 +61,24 @@ export class PreviewService {
   target(pieceId: string, page: number) {
     return `sheet-previews/${pieceId}/page-${page}.png`;
   }
+  private pieceExists(id: string) {
+    return !!this.db.prepare("SELECT 1 FROM pieces WHERE id=?").get(id);
+  }
+  private jobExists(job: Job) {
+    return (
+      this.pieceExists(job.piece_id) &&
+      !!this.db
+        .prepare("SELECT 1 FROM piece_preview_jobs WHERE id=? AND piece_id=?")
+        .get(job.id, job.piece_id)
+    );
+  }
   enqueue(piece: Piece, pages: number[], initial = false) {
+    return immediate(this.db, () => {
+      if (!this.pieceExists(piece.id)) return undefined;
+      return this.enqueueExisting(piece, pages, initial);
+    });
+  }
+  private enqueueExisting(piece: Piece, pages: number[], initial: boolean) {
     if (
       !pages.length ||
       pages.some((n) => !Number.isInteger(n) || n < 1 || n > piece.page_count)
@@ -109,6 +126,7 @@ export class PreviewService {
         Boolean,
       );
     immediate(this.db, () => {
+      if (!this.pieceExists(piece.id)) return;
       const failure = this.db
         .prepare(
           "SELECT 1 FROM piece_preview_jobs WHERE piece_id=? AND is_initial_job=1 AND attempts>=3 AND status='failed'",
@@ -137,18 +155,21 @@ export class PreviewService {
       const valid =
         row.relative_path === this.target(row.piece_id, row.page_number) &&
         (await validImage(await this.media.path(row.relative_path), true));
-      if (valid)
-        this.db
-          .prepare(
-            "UPDATE piece_preview_pages SET state='ready' WHERE piece_id=? AND page_number=?",
-          )
-          .run(row.piece_id, row.page_number);
-      else
-        this.db
-          .prepare(
-            "DELETE FROM piece_preview_pages WHERE piece_id=? AND page_number=?",
-          )
-          .run(row.piece_id, row.page_number);
+      immediate(this.db, () => {
+        if (!this.pieceExists(row.piece_id)) return;
+        if (valid)
+          this.db
+            .prepare(
+              "UPDATE piece_preview_pages SET state='ready' WHERE piece_id=? AND page_number=?",
+            )
+            .run(row.piece_id, row.page_number);
+        else
+          this.db
+            .prepare(
+              "DELETE FROM piece_preview_pages WHERE piece_id=? AND page_number=?",
+            )
+            .run(row.piece_id, row.page_number);
+      });
     }
     for (const job of this.db
       .prepare(
@@ -165,6 +186,7 @@ export class PreviewService {
         ),
       );
       immediate(this.db, () => {
+        if (!this.jobExists(job)) return;
         pages.forEach((page, i) => {
           if (valid[i]) this.ready(job.piece_id, page, paths[i]!);
         });
@@ -239,6 +261,7 @@ export class PreviewService {
         .get(piece.sheet_asset_id) as { relative_path: string } | undefined;
       if (!asset) throw new Error("Missing sheet");
       const source = await this.media.path(asset.relative_path);
+      if (!this.jobExists(job)) return;
       await mkdir(staging, { recursive: true });
       for (const [i, page] of pages.entries()) {
         if (paths[i] !== this.target(piece.id, page))
@@ -246,6 +269,7 @@ export class PreviewService {
         const target = await this.media.path(paths[i]!);
         // Adopt a file published before a crash without re-rendering it.
         if (await validImage(target, true)) continue;
+        if (!this.jobExists(job)) return;
         const output = join(staging, `page-${page}.png`);
         if (piece.file_type === "pdf")
           await runProcess(
@@ -276,6 +300,9 @@ export class PreviewService {
         } finally {
           await h.close();
         }
+        if (!this.jobExists(job)) return;
+        await mkdir(dirname(target), { recursive: true });
+        if (!this.jobExists(job)) return;
         await rename(output, target);
         await syncDir(dirname(target));
       }
@@ -295,6 +322,7 @@ export class PreviewService {
           )
         ).every(Boolean);
       immediate(this.db, () => {
+        if (!this.jobExists(job)) return;
         pages.forEach((page, i) => this.ready(piece.id, page, paths[i]!));
         this.db
           .prepare(
@@ -310,14 +338,24 @@ export class PreviewService {
       });
     } catch (e) {
       const failed = job.attempts + 1 >= 3;
-      this.db
-        .prepare(
-          "UPDATE piece_preview_jobs SET status=?,error=?,updated_at=? WHERE id=?",
-        )
-        .run(failed ? "failed" : "queued", String(e), now(), job.id);
-      if (job.is_initial_job && failed) await this.recompute(piece);
+      const retained = immediate(this.db, () => {
+        if (!this.jobExists(job)) return false;
+        this.db
+          .prepare(
+            "UPDATE piece_preview_jobs SET status=?,error=?,updated_at=? WHERE id=?",
+          )
+          .run(failed ? "failed" : "queued", String(e), now(), job.id);
+        return true;
+      });
+      if (retained && job.is_initial_job && failed) await this.recompute(piece);
     } finally {
       await rm(staging, { recursive: true, force: true });
+      // A delete may race an awaited mkdir/rename. The renderer owns the last
+      // cleanup after its filesystem work settles, without delaying deletion.
+      if (!this.pieceExists(piece.id)) {
+        await rm(dirname(staging), { recursive: true, force: true, maxRetries: 3 });
+        await syncDir(dirname(dirname(staging)));
+      }
     }
   }
   async ensurePages(piece: Piece, pages: number[]) {
@@ -328,19 +366,27 @@ export class PreviewService {
     for (const p of pages)
       if (!(await this.validPage(piece.id, p))) missing.push(p);
     if (missing.length) {
-      const id = this.enqueue(piece, missing, false);
-      const job = this.db
-        .prepare("SELECT * FROM piece_preview_jobs WHERE id=?")
-        .get(id) as Job;
-      this.db
-        .prepare(
-          "UPDATE piece_preview_jobs SET status='running',attempts=attempts+1 WHERE id=?",
-        )
-        .run(id);
+      const job = immediate(this.db, () => {
+        if (!this.pieceExists(piece.id)) return undefined;
+        const id = this.enqueue(piece, missing, false);
+        if (!id) return undefined;
+        const row = this.db
+          .prepare("SELECT * FROM piece_preview_jobs WHERE id=?")
+          .get(id) as Job | undefined;
+        if (!row) return undefined;
+        this.db
+          .prepare(
+            "UPDATE piece_preview_jobs SET status='running',attempts=attempts+1 WHERE id=?",
+          )
+          .run(id);
+        return row;
+      });
+      if (!job) return false;
       await this.render(job);
     }
-    return (
+    const valid = (
       await Promise.all(pages.map((p) => this.validPage(piece.id, p)))
     ).every(Boolean);
+    return this.pieceExists(piece.id) && valid;
   }
 }

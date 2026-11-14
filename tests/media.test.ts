@@ -1,3 +1,4 @@
+import { watch } from "node:fs";
 import { afterEach, expect, it } from "vitest";
 import { mkdir, writeFile, access, readFile, mkdtemp, rm, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -5,7 +6,7 @@ import { buildApp } from "../server/app.js";
 import { config } from "../server/config.js";
 import { dirname, join } from "node:path";
 import sharp from "sharp";
-import { fixture, pdf } from "./helpers.js";
+import { fixture, pdf, midi, passage } from "./helpers.js";
 const clean: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
   for (const fn of clean.splice(0).reverse()) await fn();
@@ -195,3 +196,110 @@ it("restricts media paths to valid media subtrees", async () => {
   for (const rel of ["../outside", ".orphans/saved.mid", "other/file", "takes/../../outside"])
     await expect(f.media.path(rel)).rejects.toThrow("Unsafe media path");
 });
+
+async function expectPieceRemoved(f: Awaited<ReturnType<typeof fixture>>, id: string) {
+  expect(f.piano.get(id)).toBeUndefined();
+  for (const table of ["piece_preview_pages", "piece_preview_jobs", "takes"])
+    expect(f.db.prepare(`SELECT COUNT(*) n FROM ${table} WHERE piece_id=?`).get(id))
+      .toEqual({ n: 0 });
+  expect(f.db.pragma("foreign_key_check")).toEqual([]);
+  await expect(access(await f.media.path(`sheet-previews/${id}`)))
+    .rejects.toMatchObject({ code: "ENOENT" });
+}
+
+it("deletes rendered previews, sheets and takes immediately without a restart sweep", async () => {
+  const f = await fixture();
+  clean.push(f.close);
+  const piece = await f.piano.create("Delete image", {
+    filename: "score.png", data: await png(),
+  });
+  await f.takes.upload(piece.id, "midi", midi, passage);
+  await f.previews.runNext();
+  await expect(access(await f.media.path(f.previews.target(piece.id, 1))))
+    .resolves.toBeUndefined();
+  const assets = f.db.prepare("SELECT relative_path FROM media_assets").all() as
+    { relative_path: string }[];
+  expect(assets).toHaveLength(2);
+  await f.piano.delete(piece.id);
+  await expectPieceRemoved(f, piece.id);
+  expect(f.db.prepare("SELECT COUNT(*) n FROM media_assets").get()).toEqual({ n: 0 });
+  for (const asset of assets)
+    await expect(access(await f.media.path(asset.relative_path)))
+      .rejects.toMatchObject({ code: "ENOENT" });
+});
+
+it.each(["runNext", "ensurePages"] as const)(
+  "%s tolerates deletion during rendering and publication with real filesystem events",
+  async (method) => {
+    for (const phase of ["staging", "publication"] as const) {
+      const f = await fixture();
+      clean.push(f.close);
+      const piece = await f.piano.create(`Race ${method} ${phase}`, {
+        filename: "score.pdf", data: pdf(1),
+      });
+      // Exercise the final-attempt catch path if deletion interrupts rendering.
+      f.db.prepare("UPDATE piece_preview_jobs SET attempts=2 WHERE piece_id=?").run(piece.id);
+      const dir = await f.media.path(`sheet-previews/${piece.id}`);
+      await mkdir(dir, { recursive: true });
+      let closeWatcher: () => void = () => {};
+      const deleted = new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          closeWatcher();
+          reject(new Error(`No ${phase} event observed`));
+        }, 3000);
+        const watcher = watch(dir, (_event, filename) => {
+          const name = String(filename);
+          if (phase === "staging" ? !name.startsWith(".staging-") : name !== "page-1.png") return;
+          closeWatcher();
+          // delete() removes DB rows synchronously, before its first await.
+          try {
+            expect(f.db.prepare("SELECT status FROM piece_preview_jobs WHERE piece_id=? AND status='running'").get(piece.id))
+              .toEqual({ status: "running" });
+            f.piano.delete(piece.id).then(resolve, reject);
+          } catch (error) {
+            reject(error);
+          }
+        });
+        closeWatcher = () => { clearTimeout(timer); watcher.close(); };
+      });
+      const rendering = method === "runNext"
+        ? f.previews.runNext()
+        : f.previews.ensurePages(piece, [1]);
+      try {
+        const [result] = await Promise.all([rendering, deleted]);
+        expect(result).toBe(method === "runNext");
+        await expectPieceRemoved(f, piece.id);
+      } finally {
+        closeWatcher();
+        await rendering;
+      }
+    }
+  },
+);
+
+it.each(["ensurePages", "recompute", "reconcile"] as const)(
+  "%s fences deletion while validating existing preview files",
+  async (method) => {
+    const f = await fixture();
+    clean.push(f.close);
+    const piece = await f.piano.create("Validation race", {
+      filename: "score.png", data: await png(),
+    });
+    await f.previews.runNext();
+    // A ready row forces validation to await real filesystem reads. A missing
+    // second page also makes ensurePages/recompute try to enqueue new work.
+    f.db.prepare("UPDATE pieces SET page_count=2 WHERE id=?").run(piece.id);
+    const current = f.piano.get(piece.id)!;
+    f.db.prepare("UPDATE piece_preview_jobs SET status='running' WHERE piece_id=?").run(piece.id);
+    const work = method === "ensurePages" ? f.previews.ensurePages(current, [1, 2])
+      : method === "recompute" ? f.previews.recompute(current)
+      : f.previews.reconcile();
+    // Allow exclusive/reconcile entry to start validating before deleting.
+    await Promise.resolve();
+    const deletion = f.piano.delete(piece.id);
+    const [result] = await Promise.all([work, deletion]);
+    if (method === "ensurePages") expect(result).toBe(false);
+    await expectPieceRemoved(f, piece.id);
+    expect(f.previews.enqueue(current, [1])).toBeUndefined();
+  },
+);

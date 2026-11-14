@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
+import { rm } from "node:fs/promises";
 import { extname } from "node:path";
 import { type Db, now, immediate } from "../../db/index.js";
 import { runProcess } from "../../providers/process.js";
-import { MediaStore } from "./media-store.js";
+import { MediaStore, syncDir } from "./media-store.js";
 import { type Piece, PreviewService, validImage } from "./previews.js";
 import { parseScore } from "./musicxml.js";
 export class PianoService {
@@ -124,7 +125,16 @@ export class PianoService {
           .run(asset.id);
     });
     for (const asset of assets) await this.media.remove(asset.id);
-    // Preview files are swept on restart after all remaining jobs are reconciled.
+    await rm(await this.media.path(`sheet-previews/${id}`), {
+      recursive: true,
+      force: true,
+      maxRetries: 3,
+    });
+    try {
+      await syncDir(await this.media.path("sheet-previews"));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
   }
   get(id: string) {
     return this.db.prepare("SELECT * FROM pieces WHERE id=?").get(id) as

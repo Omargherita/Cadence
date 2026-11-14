@@ -157,6 +157,35 @@ it.each(invalidDurations.slice(1))("rejects invalid explicit grace durations: %s
   `), false)).rejects.toThrow("Invalid score timing");
 });
 
+it.each(["note", "backup", "forward"])("rejects division overflow on %s", async (tag) => {
+  for (const [divisions, duration] of [["1e-308", "10"], ["1e-309", "1"]]) {
+    const contents = tag === "note"
+      ? `<note><rest/><duration>${duration}</duration></note>`
+      : `<${tag}><duration>${duration}</duration></${tag}>`;
+    await expect(parseScore(scoreXml(`
+      <attributes><divisions>${divisions}</divisions></attributes>
+      ${contents}
+    `), false), `${tag}: ${duration} / ${divisions}`)
+      .rejects.toThrow("Invalid score timing");
+  }
+});
+
+it.each([
+  ["note", "note"],
+  ["note", "forward"],
+  ["forward", "note"],
+  ["forward", "forward"],
+  ["backup", "backup"],
+])("rejects cumulative cursor overflow across %s and %s", async (first, second) => {
+  const contents = [first, second].map((tag) => tag === "note"
+    ? "<note><rest/><duration>1e308</duration></note>"
+    : `<${tag}><duration>1e308</duration></${tag}>`).join("");
+  await expect(parseScore(scoreXml(`
+    <attributes><divisions>1</divisions></attributes>
+    ${contents}
+  `), false)).rejects.toThrow("Invalid score timing");
+});
+
 it.each(["0", "-4", "", "not-a-number", "<unexpected/>", "Infinity"])(
   "rejects invalid attributed divisions %j", async (divisions) => {
     await expect(parseScore(scoreXml(`

@@ -177,7 +177,11 @@ export async function parseScore(
           const rawDuration = number(v.duration, Number.NaN);
           if (!Number.isFinite(rawDuration) || rawDuration < 0)
             throw new Error("Invalid score timing");
-          cursor += (key === "backup" ? -1 : 1) * rawDuration / divisions;
+          const delta = (key === "backup" ? -1 : 1) * rawDuration / divisions;
+          const nextCursor = cursor + delta;
+          if (!Number.isFinite(delta) || !Number.isFinite(nextCursor))
+            throw new Error("Invalid score timing");
+          cursor = nextCursor;
         }
         if (key === "direction" || key === "barline")
           markings.push({ type: key, ...v });
@@ -220,7 +224,7 @@ export async function parseScore(
               : null;
           if (!rest && !unpitched && (midi === null || midi < 0 || midi > 127))
             throw new Error("Invalid score pitch");
-          if (onset < 0 || duration < 0)
+          if (!Number.isFinite(onset) || !Number.isFinite(duration) || onset < 0 || duration < 0)
             throw new Error("Invalid score timing");
           notes.push({
             voice: text(v.voice) || "1",
@@ -240,8 +244,11 @@ export async function parseScore(
               value: v.notations,
             });
           if (!chord) {
+            const nextCursor = cursor + duration;
+            if (!Number.isFinite(nextCursor))
+              throw new Error("Invalid score timing");
             lastOnset = cursor;
-            cursor += duration;
+            cursor = nextCursor;
           }
         }
       }

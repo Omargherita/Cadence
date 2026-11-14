@@ -1,10 +1,10 @@
+import { assertSignalOwned } from "../../runtime-lock.js";
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, open } from "node:fs/promises";
 import { join, dirname } from "node:path";
 import sharp from "sharp";
 import { type Db, immediate, now } from "../../db/index.js";
 import { runProcess } from "../../providers/process.js";
-import { MediaStore, syncDir, assertMediaRecoverySafe } from "./media-store.js";
+import { MediaStore, ownedFs, assertMediaRecoverySafe } from "./media-store.js";
 export type Piece = {
   id: string;
   title: string;
@@ -27,9 +27,9 @@ type Job = {
   status: string;
   attempts: number;
 };
-export async function validImage(path: string, pngOnly = false) {
+export async function validImage(path: string, pngOnly = false, signal?: AbortSignal) {
   try {
-    const b = await readFile(path);
+    const b = await ownedFs(signal).readFile(path);
     if (!b.length || b.length > 40_000_000) return false;
     if (
       pngOnly &&
@@ -40,8 +40,10 @@ export async function validImage(path: string, pngOnly = false) {
       m = await s.metadata();
     if (!m.width || !m.height) return false;
     await s.raw().toBuffer();
+    assertSignalOwned(signal);
     return true;
   } catch {
+    assertSignalOwned(signal);
     return false;
   }
 }
@@ -55,9 +57,16 @@ export class PreviewService {
     return result;
   }
   constructor(
-    private db: Db,
+    private database: Db,
     private media: MediaStore,
+    private signal?: AbortSignal,
   ) {}
+  private get io() { return ownedFs(this.signal); }
+  private get db() {
+    assertSignalOwned(this.signal);
+    return this.database;
+  }
+
   target(pieceId: string, page: number) {
     return `sheet-previews/${pieceId}/page-${page}.png`;
   }
@@ -114,7 +123,7 @@ export class PreviewService {
     return (
       !!row &&
       row.relative_path === this.target(piece, page) &&
-      (await validImage(await this.media.path(row.relative_path), true))
+      (await validImage(await this.media.path(row.relative_path), true, this.signal))
     );
   }
   async recompute(piece: Piece) {
@@ -142,7 +151,7 @@ export class PreviewService {
     });
   }
   async reconcile() {
-    await assertMediaRecoverySafe(dirname(this.media.root), this.db);
+    await assertMediaRecoverySafe(dirname(this.media.root), this.db, this.signal);
     // Validate existing ready rows first so corrupt or missing files cannot keep initial_ready.
     for (const row of this.db
       .prepare("SELECT * FROM piece_preview_pages")
@@ -154,7 +163,7 @@ export class PreviewService {
     }[]) {
       const valid =
         row.relative_path === this.target(row.piece_id, row.page_number) &&
-        (await validImage(await this.media.path(row.relative_path), true));
+        (await validImage(await this.media.path(row.relative_path), true, this.signal));
       immediate(this.db, () => {
         if (!this.pieceExists(row.piece_id)) return;
         if (valid)
@@ -182,7 +191,7 @@ export class PreviewService {
         pages.map(
           async (p, i) =>
             paths[i] === this.target(job.piece_id, p) &&
-            (await validImage(await this.media.path(paths[i]!), true)),
+            (await validImage(await this.media.path(paths[i]!), true, this.signal)),
         ),
       );
       immediate(this.db, () => {
@@ -262,13 +271,13 @@ export class PreviewService {
       if (!asset) throw new Error("Missing sheet");
       const source = await this.media.path(asset.relative_path);
       if (!this.jobExists(job)) return;
-      await mkdir(staging, { recursive: true });
+      await this.io.mkdir(staging, { recursive: true });
       for (const [i, page] of pages.entries()) {
         if (paths[i] !== this.target(piece.id, page))
           throw new Error("Invalid job target");
         const target = await this.media.path(paths[i]!);
         // Adopt a file published before a crash without re-rendering it.
-        if (await validImage(target, true)) continue;
+        if (await validImage(target, true, this.signal)) continue;
         if (!this.jobExists(job)) return;
         const output = join(staging, `page-${page}.png`);
         if (piece.file_type === "pdf")
@@ -286,25 +295,29 @@ export class PreviewService {
               source,
               output.slice(0, -4),
             ],
-            { timeoutMs: 60000 },
+            { timeoutMs: 60000, signal: this.signal },
           );
-        else
-          await sharp(source, { limitInputPixels: 40_000_000 })
+        else {
+          assertSignalOwned(this.signal);
+          const image = await sharp(await this.io.readFile(source), { limitInputPixels: 40_000_000 })
             .png()
-            .toFile(output);
-        if (!(await validImage(output, true)))
+            .toBuffer();
+          await this.io.writeFile(output, image);
+        }
+        if (!(await validImage(output, true, this.signal)))
           throw new Error(`Invalid rendered page ${page}`);
-        const h = await open(output, "r");
+        const h = await this.io.open(output, "r");
         try {
+          assertSignalOwned(this.signal);
           await h.sync();
         } finally {
           await h.close();
         }
         if (!this.jobExists(job)) return;
-        await mkdir(dirname(target), { recursive: true });
+        await this.io.mkdir(dirname(target), { recursive: true });
         if (!this.jobExists(job)) return;
-        await rename(output, target);
-        await syncDir(dirname(target));
+        await this.io.rename(output, target);
+        await this.io.syncDir(dirname(target));
       }
       const initial = initialPages(piece);
       const initialValid =
@@ -316,6 +329,7 @@ export class PreviewService {
                 ? await validImage(
                     await this.media.path(this.target(piece.id, p)),
                     true,
+                    this.signal,
                   )
                 : await this.validPage(piece.id, p),
             ),
@@ -337,6 +351,7 @@ export class PreviewService {
             .run(piece.id);
       });
     } catch (e) {
+      if (this.signal?.aborted) throw e;
       const failed = job.attempts + 1 >= 3;
       const retained = immediate(this.db, () => {
         if (!this.jobExists(job)) return false;
@@ -349,12 +364,14 @@ export class PreviewService {
       });
       if (retained && job.is_initial_job && failed) await this.recompute(piece);
     } finally {
-      await rm(staging, { recursive: true, force: true });
-      // A delete may race an awaited mkdir/rename. The renderer owns the last
-      // cleanup after its filesystem work settles, without delaying deletion.
-      if (!this.pieceExists(piece.id)) {
-        await rm(dirname(staging), { recursive: true, force: true, maxRetries: 3 });
-        await syncDir(dirname(dirname(staging)));
+      if (!this.signal?.aborted) {
+        await this.io.rm(staging, { recursive: true, force: true });
+        // A delete may race an awaited mkdir/rename. The renderer owns the last
+        // cleanup after its filesystem work settles, without delaying deletion.
+        if (!this.pieceExists(piece.id)) {
+          await this.io.rm(dirname(staging), { recursive: true, force: true, maxRetries: 3 });
+          await this.io.syncDir(dirname(dirname(staging)));
+        }
       }
     }
   }

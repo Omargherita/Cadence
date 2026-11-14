@@ -1,3 +1,4 @@
+import { assertSignalOwned } from "../runtime-lock.js";
 import { mkdtemp, writeFile, readFile, rm, access } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -40,14 +41,15 @@ export class CliProvider {
     public command: string,
   ) {}
   private inFlightProbe?: Promise<Readiness>;
-  probe(): Promise<Readiness> {
+  probe(signal?: AbortSignal): Promise<Readiness> {
+    assertSignalOwned(signal);
     if (!this.inFlightProbe)
-      this.inFlightProbe = this.probeNext().finally(() => {
+      this.inFlightProbe = this.probeNext(signal).finally(() => {
         this.inFlightProbe = undefined;
       });
     return this.inFlightProbe;
   }
-  private async probeNext(): Promise<Readiness> {
+  private async probeNext(signal?: AbortSignal): Promise<Readiness> {
     const next: Omit<Readiness, "lastRun"> = {
       installed: false,
       configured: false,
@@ -63,6 +65,7 @@ export class CliProvider {
             : ["--help"],
         {
           timeoutMs: 10000,
+          signal,
           env: this.name === "opencode" ? openCodeEnv() : undefined,
         },
       );
@@ -95,6 +98,7 @@ export class CliProvider {
     } catch (e) {
       next.error = String(e);
     }
+    assertSignalOwned(signal);
     const explicit = process.env.CADENCE_CONFIGURED_PROVIDERS;
     next.configured =
       explicit !== undefined
@@ -102,22 +106,25 @@ export class CliProvider {
             .split(",")
             .map((s) => s.trim())
             .includes(this.name)
-        : await this.detectConfigured(next);
+        : await this.detectConfigured(next, signal);
+    assertSignalOwned(signal);
     this.readiness = { ...next, lastRun: this.readiness.lastRun };
     return this.readiness;
   }
-  private async detectConfigured(next: Omit<Readiness, "lastRun">) {
+  private async detectConfigured(next: Omit<Readiness, "lastRun">, signal?: AbortSignal) {
     if (!next.installed || !next.capable) return false;
     try {
       if (this.name === "codex") {
         await runProcess(this.command, ["login", "status"], {
           timeoutMs: 10000,
+          signal,
         });
         return true;
       }
       if (this.name === "opencode") {
         const auth = await runProcess(this.command, ["auth", "list"], {
           timeoutMs: 10000,
+          signal,
           env: openCodeEnv(),
         }).catch(() => null);
         const credentials = auth ? auth.stdout + auth.stderr : "";
@@ -130,6 +137,7 @@ export class CliProvider {
           return true;
         const models = await runProcess(this.command, ["models"], {
           timeoutMs: 10000,
+          signal,
           env: openCodeEnv(),
         });
         return /^[\w.-]+\/[^\s]+$/m.test(models.stdout.trim());
@@ -137,6 +145,7 @@ export class CliProvider {
       // agy uses its desktop session; no separate CLI login command exists.
       const result = await runProcess(this.command, ["models"], {
         timeoutMs: 10000,
+        signal,
       });
       return (
         !!result.stdout.trim() &&
@@ -145,6 +154,7 @@ export class CliProvider {
         )
       );
     } catch {
+      assertSignalOwned(signal);
       return false;
     }
   }
@@ -153,7 +163,9 @@ export class CliProvider {
     schema: z.ZodType<T>,
     images: string[] = [],
     readDirs: string[] = [],
+    signal?: AbortSignal,
   ): Promise<T> {
+    assertSignalOwned(signal);
     if (
       !this.readiness.installed ||
       !this.readiness.configured ||
@@ -162,10 +174,12 @@ export class CliProvider {
       throw new ProcessError(`${this.name} unavailable or unconfigured`);
     if (images.length && this.name !== "codex")
       throw new ProcessError("Visual inspection requires Codex");
+    assertSignalOwned(signal);
     const cwd = await mkdtemp(join(tmpdir(), "cadence-provider-"));
     const schemaFile = join(cwd, "schema.json"),
       output = join(cwd, "result.json");
     try {
+      assertSignalOwned(signal);
       await writeFile(
         schemaFile,
         JSON.stringify(strictSchema(z.toJSONSchema(schema))),
@@ -207,11 +221,13 @@ export class CliProvider {
       else {
         const configFile = join(cwd, "opencode.json");
         const promptFile = join(cwd, "prompt.md");
+        assertSignalOwned(signal);
         await writeFile(
           promptFile,
           `${prompt}\nReturn JSON matching this schema: ${JSON.stringify(strictSchema(z.toJSONSchema(schema)))}`,
           { mode: 0o600 },
         );
+        assertSignalOwned(signal);
         await writeFile(
           configFile,
           JSON.stringify({
@@ -234,14 +250,19 @@ export class CliProvider {
       const result = await runProcess(this.command, args, {
         cwd,
         timeoutMs: 180000,
+        signal,
         env,
         input: this.name === "opencode" ? undefined : prompt,
       });
+      assertSignalOwned(signal);
       let raw: unknown;
       if (this.name === "codex") {
+        assertSignalOwned(signal);
         await access(output);
+        assertSignalOwned(signal);
         raw = JSON.parse(await readFile(output, "utf8"));
       } else raw = extractJson(result.stdout);
+      assertSignalOwned(signal);
       const parsed = schema.parse(raw);
       this.readiness.lastRun = { at: new Date().toISOString(), ok: true };
       return parsed;
@@ -253,7 +274,7 @@ export class CliProvider {
       };
       throw e;
     } finally {
-      await rm(cwd, { recursive: true, force: true });
+      if (!signal?.aborted) await rm(cwd, { recursive: true, force: true });
     }
   }
 }

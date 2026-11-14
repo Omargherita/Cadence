@@ -1,3 +1,4 @@
+import { assertSignalOwned } from "../../runtime-lock.js";
 import { readFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import {
@@ -20,12 +21,19 @@ type Reference = {
 export class TeacherService {
   private references: Reference[] = [];
   constructor(
-    private db: Db,
+    private database: Db,
     private media: MediaStore,
     private previews: PreviewService,
     private providers: CliProvider[],
+    private signal?: AbortSignal,
   ) {}
+  private get db() {
+    assertSignalOwned(this.signal);
+    return this.database;
+  }
+
   async init() {
+    assertSignalOwned(this.signal);
     this.references = JSON.parse(
       await readFile(
         new URL("../../data/piano-references.json", import.meta.url),
@@ -82,6 +90,8 @@ export class TeacherService {
       prompt,
       teacherResponseSchema,
       context.images,
+      [],
+      this.signal,
     );
     const result = this.ground(
       response,

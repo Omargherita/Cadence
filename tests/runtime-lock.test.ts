@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:net";
@@ -12,11 +12,14 @@ import { buildApp } from "../server/app.js";
 import { config } from "../server/config.js";
 import { openDb } from "../server/db/index.js";
 import { MediaStore } from "../server/features/piano/media-store.js";
-import { fixture, midi, passage } from "./helpers.js";
+import { PreviewService } from "../server/features/piano/previews.js";
+import { runProcess } from "../server/providers/process.js";
+import { fixture, midi, passage, pdf } from "./helpers.js";
 
 const clean: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   for (const fn of clean.splice(0).reverse()) await fn();
 });
 async function directory() {
@@ -293,11 +296,14 @@ it("reports unexpected holder death once and keeps explicit release quiet", asyn
   process.kill(lock.pid!, "SIGKILL");
   await vi.waitFor(() => expect(lost).toHaveBeenCalledTimes(1));
   expect(lock.held).toBe(false);
+  expect(lock.signal.aborted).toBe(true);
+  expect(lock.signal.reason).toBeInstanceOf(RuntimeLockError);
   await Promise.all([lock.release(), lock.release()]);
   expect(lost).toHaveBeenCalledTimes(1);
   const next = await acquireRuntimeLock(dir, { onLost: lost });
   await next.release();
   expect(next.held).toBe(false);
+  expect(next.signal.aborted).toBe(false);
   expect(lost).toHaveBeenCalledTimes(1);
 });
 
@@ -381,4 +387,105 @@ it("exits a live server non-zero cleanly when its holder is killed", async () =>
   expect(owner.child.signalCode).toBeNull();
   const next = await acquireRuntimeLock(dir);
   await next.release();
+});
+
+
+it("fences a paused startup sweep after a new owner publishes ready media", async () => {
+  const f = await fixture();
+  clean.push(f.close);
+  await f.piece(); // A matching durable DB permits startup recovery.
+  const rel = "sheets/ownership-transfer.pdf";
+  await writeFile(join(f.dir, "media", rel), "old unreferenced media");
+  const holder = captureLock();
+  const paused = gate(), resume = gate(), lost = gate();
+  const sweep = MediaStore.prototype.sweep;
+  const path = MediaStore.prototype.path;
+  let sweeping = false;
+  vi.spyOn(MediaStore.prototype, "sweep").mockImplementation(async function (this: MediaStore) {
+    sweeping = true;
+    await sweep.call(this);
+  });
+  vi.spyOn(MediaStore.prototype, "path").mockImplementation(async function (this: MediaStore, value: string) {
+    const result = await path.call(this, value);
+    if (sweeping && value === rel) {
+      paused.resolve();
+      await resume.promise;
+    }
+    return result;
+  });
+  const building = buildApp({
+    cfg: config({ CADENCE_DATA_DIR: f.dir }), workers: false, probeProviders: false,
+    onLockLost: lost.resolve,
+  });
+  const rejected = expect(building).rejects.toBeInstanceOf(RuntimeLockError);
+  clean.push(async () => { resume.resolve(); await rejected; });
+  await paused.promise;
+  process.kill(holder().pid!, "SIGKILL");
+  await lost.promise;
+  await holder().release(); // Local registry remains reserved until close.
+  const next = await acquireRuntimeLock(f.dir);
+  clean.push(() => next.release());
+  f.db.prepare("INSERT INTO media_assets VALUES (?,?,'ready','sheet',?)")
+    .run("new-owner-live", rel, new Date().toISOString());
+  await writeFile(join(f.dir, "media", rel), "new owner live media");
+  const before = f.db.prepare("SELECT * FROM media_assets").all();
+  resume.resolve();
+  await rejected;
+  expect(await readFile(join(f.dir, "media", rel), "utf8")).toBe("new owner live media");
+  expect(f.db.prepare("SELECT * FROM media_assets").all()).toEqual(before);
+  const quarantined = await readdir(join(f.dir, "media/.orphans"), { recursive: true });
+  expect(quarantined.some((entry) => entry.endsWith("ownership-transfer.pdf"))).toBe(false);
+});
+
+it.each([false, true])("aborts a live preview subprocess without catch/finally mutations (piece deleted: %s)", async (deleted) => {
+  const f = await fixture();
+  clean.push(f.close);
+  const piece = await f.piano.create("PDF", { filename: "score.pdf", data: pdf(1) });
+  const lock = await acquireRuntimeLock(f.dir);
+  clean.push(() => lock.release());
+  const bin = join(f.dir, "bin");
+  await mkdir(bin);
+  // Ignore TERM so ownership can transfer while runProcess is escalating the
+  // process group. The marker also proves the real subprocess is running.
+  await writeFile(join(bin, "pdftoppm"), `#!${process.execPath}
+const fs = require('node:fs');
+process.on('SIGTERM', () => {});
+fs.writeFileSync(process.argv.at(-1) + '.pid', String(process.pid));
+setInterval(() => {}, 1000);
+`, { mode: 0o755 });
+  vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
+  const media = new MediaStore(f.db, f.dir, lock.signal);
+  const previews = new PreviewService(f.db, media, lock.signal);
+  const job = f.db.prepare("SELECT id FROM piece_preview_jobs WHERE piece_id=?").get(piece.id) as { id: string };
+  const staging = join(f.dir, `media/sheet-previews/${piece.id}/.staging-${job.id}`);
+  const rendering = previews.runNext();
+  const rejected = expect(rendering).rejects.toBeInstanceOf(RuntimeLockError);
+  let pid = 0;
+  await vi.waitFor(async () => {
+    pid = Number(await readFile(join(staging, "page-1.pid"), "utf8"));
+    expect(pid).toBeGreaterThan(0);
+  });
+  process.kill(lock.pid!, "SIGKILL");
+  await vi.waitFor(() => expect(lock.signal.aborted).toBe(true));
+  await lock.release();
+  const next = await acquireRuntimeLock(f.dir);
+  clean.push(() => next.release());
+  // A new owner can remove the piece while retaining its own files; the old
+  // renderer must neither update its job nor delete the whole piece directory.
+  if (deleted) f.db.prepare("DELETE FROM pieces WHERE id=?").run(piece.id);
+  await writeFile(join(staging, "new-owner"), "live");
+  const before = f.db.prepare("SELECT * FROM piece_preview_jobs").all();
+  const changes = f.db.prepare("SELECT total_changes() count").get();
+  await rejected;
+  expect(() => process.kill(pid, 0)).toThrow();
+  expect(await readFile(join(staging, "new-owner"), "utf8")).toBe("live");
+  expect(f.db.prepare("SELECT * FROM piece_preview_jobs").all()).toEqual(before);
+  expect(f.db.prepare("SELECT total_changes() count").get()).toEqual(changes);
+});
+
+it("rejects an already aborted process signal before spawning", async () => {
+  const controller = new AbortController();
+  const reason = new RuntimeLockError("lost before spawn");
+  controller.abort(reason);
+  await expect(runProcess("/nonexistent/cadence-must-not-spawn", [], { signal: controller.signal })).rejects.toBe(reason);
 });

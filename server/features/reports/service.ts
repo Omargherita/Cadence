@@ -1,3 +1,4 @@
+import { assertSignalOwned } from "../../runtime-lock.js";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { DateTime } from "luxon";
@@ -20,10 +21,16 @@ type Report = {
 };
 export class ReportService {
   constructor(
-    private db: Db,
+    private database: Db,
     private providers: CliProvider[],
     private tz: string,
+    private signal?: AbortSignal,
   ) {}
+  private get db() {
+    assertSignalOwned(this.signal);
+    return this.database;
+  }
+
   schedule(instant: DateTime = DateTime.utc()) {
     const current = weekAt(instant, this.tz);
     freezeBaseline(this.db, current.weekStart, this.tz, instant);
@@ -116,7 +123,9 @@ export class ReportService {
     const row = this.claim();
     if (!row) return;
     const renew = setInterval(
-      () =>
+      () => {
+        if (this.signal?.aborted) return;
+        assertSignalOwned(this.signal);
         this.db
           .prepare(
             `UPDATE weekly_reports SET lease_expires_at=?,updated_at=? WHERE id=? AND claim_token=? AND status='running' AND lease_expires_at>?`,
@@ -127,7 +136,8 @@ export class ReportService {
             row.id,
             row.claim_token,
             now(),
-          ),
+          );
+      },
       30000,
     );
     try {
@@ -157,7 +167,7 @@ export class ReportService {
       const results = await Promise.allSettled(
         available.map(async (p) => ({
           provider: p.name,
-          report: await transientRetry(() => p.run(prompt, reportSchema)),
+          report: await transientRetry(() => p.run(prompt, reportSchema, [], [], this.signal)),
         })),
       );
       const successes = results.flatMap((r) =>
@@ -201,9 +211,10 @@ export class ReportService {
         void runProcess(
           "notify-send",
           ["Cadence", "Your weekly report is ready"],
-          { timeoutMs: 5000 },
+          { timeoutMs: 5000, signal: this.signal },
         ).catch(() => {});
     } catch (e) {
+      if (this.signal?.aborted) throw e;
       this.db
         .prepare(
           `UPDATE weekly_reports SET status=?,claim_token=NULL,error=?,lease_expires_at=NULL,updated_at=? WHERE id=? AND claim_token=? AND status='running' AND lease_expires_at>?`,

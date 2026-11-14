@@ -86,7 +86,7 @@ export async function buildApp(
       throw new Error("Incomplete restore: .restore-in-progress exists; recover prior state before starting Cadence");
     const dbPath = join(cfg.dataDir, "db/app.db");
     if (!options.db && !existsSync(dbPath))
-      await assertMediaRecoverySafe(cfg.dataDir);
+      await assertMediaRecoverySafe(cfg.dataDir, undefined, lock?.signal);
     if (lockLost) throw new RuntimeLockError("Runtime lock lost during startup");
     const db = options.db ?? (ownedDb = openDb(dbPath));
     const app = Fastify({ logger: true, bodyLimit: 30_000_000 });
@@ -149,20 +149,20 @@ export async function buildApp(
         parts: 13,
       },
     });
-    const media = new MediaStore(db, cfg.dataDir);
+    const media = new MediaStore(db, cfg.dataDir, lock?.signal);
     await media.init();
-    const previews = new PreviewService(db, media);
+    const previews = new PreviewService(db, media, lock?.signal);
     // Reconcile and sweep fully before HTTP readiness or take worker recovery.
     await previews.reconcile();
     const providers = createProviders();
     if (options.probeProviders !== false)
-      await Promise.all(providers.map((p) => p.probe()));
-    const reports = new ReportService(db, providers, cfg.tz),
-      piano = new PianoService(db, media, previews),
+      await Promise.all(providers.map((p) => p.probe(lock?.signal)));
+    const reports = new ReportService(db, providers, cfg.tz, lock?.signal),
+      piano = new PianoService(db, media, previews, lock?.signal),
       takes = new TakeService(db, media),
-      teacher = new TeacherService(db, media, previews, providers);
+      teacher = new TeacherService(db, media, previews, providers, lock?.signal);
     await teacher.init();
-    const takeWorker = new TakeWorker(db, cfg, media, previews, takes, teacher);
+    const takeWorker = new TakeWorker(db, cfg, media, previews, takes, teacher, lock?.signal);
     takeWorker.recover();
     app.setErrorHandler((error, request, reply) => {
       const { statusCode, message } = classifyHttpError(error);
@@ -469,7 +469,7 @@ export async function buildApp(
               probeBusy = true;
               track(async () => {
                 try {
-                  await Promise.all(providers.map((p) => p.probe()));
+                  await Promise.all(providers.map((p) => p.probe(lock?.signal)));
                 } finally {
                   probeBusy = false;
                 }

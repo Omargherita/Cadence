@@ -1,17 +1,24 @@
+import { assertSignalOwned } from "../../runtime-lock.js";
 import { randomUUID } from "node:crypto";
-import { rm } from "node:fs/promises";
 import { extname } from "node:path";
 import { type Db, now, immediate } from "../../db/index.js";
 import { runProcess } from "../../providers/process.js";
-import { MediaStore, syncDir } from "./media-store.js";
+import { MediaStore, ownedFs } from "./media-store.js";
 import { type Piece, PreviewService, validImage } from "./previews.js";
 import { parseScore } from "./musicxml.js";
 export class PianoService {
   constructor(
-    private db: Db,
+    private database: Db,
     private media: MediaStore,
     private previews: PreviewService,
+    private signal?: AbortSignal,
   ) {}
+  private get io() { return ownedFs(this.signal); }
+  private get db() {
+    assertSignalOwned(this.signal);
+    return this.database;
+  }
+
   async create(
     title: string,
     file?: { filename: string; data: Buffer },
@@ -59,20 +66,19 @@ export class PianoService {
     metadata: { composer: string; genre: string },
   ) {
     // Validation happens in a separate temporary file; only the final commit publishes a sheet reference.
-    const { mkdtemp, writeFile, rm } = await import("node:fs/promises");
     const { tmpdir } = await import("node:os");
     const { join } = await import("node:path");
-    const temp = await mkdtemp(join(tmpdir(), "cadence-sheet-"));
+    const temp = await this.io.mkdtemp(join(tmpdir(), "cadence-sheet-"));
     try {
       const path = join(temp, `sheet.${ext}`);
-      await writeFile(path, data);
+      await this.io.writeFile(path, data);
       if (kind === "pdf") {
-        const info = await runProcess("pdfinfo", [path], { timeoutMs: 15000 });
+        const info = await runProcess("pdfinfo", [path], { timeoutMs: 15000, signal: this.signal });
         pages = Number(/^Pages:\s+(\d+)/m.exec(info.stdout)?.[1]);
         if (!Number.isInteger(pages) || pages <= 0 || pages > 500)
           throw new Error("Invalid PDF page count");
       }
-      if (kind === "image" && !(await validImage(path)))
+      if (kind === "image" && !(await validImage(path, false, this.signal)))
         throw new Error("Invalid sheet image");
       return await this.media.put("sheet", ext, data, (assetId) => {
         this.db
@@ -107,7 +113,7 @@ export class PianoService {
         return piece;
       });
     } finally {
-      await rm(temp, { recursive: true, force: true });
+      if (!this.signal?.aborted) await this.io.rm(temp, { recursive: true, force: true });
     }
   }
   async delete(id: string) {
@@ -125,13 +131,13 @@ export class PianoService {
           .run(asset.id);
     });
     for (const asset of assets) await this.media.remove(asset.id);
-    await rm(await this.media.path(`sheet-previews/${id}`), {
+    await this.io.rm(await this.media.path(`sheet-previews/${id}`), {
       recursive: true,
       force: true,
       maxRetries: 3,
     });
     try {
-      await syncDir(await this.media.path("sheet-previews"));
+      await this.io.syncDir(await this.media.path("sheet-previews"));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }

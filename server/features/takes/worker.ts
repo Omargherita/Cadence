@@ -1,3 +1,4 @@
+import { assertSignalOwned } from "../../runtime-lock.js";
 import { analysisSchema, type Passage } from "../../../shared/types.js";
 import type { Db } from "../../db/index.js";
 import type { Config } from "../../config.js";
@@ -10,13 +11,19 @@ import { type Take, TakeService } from "./service.js";
 export class TakeWorker {
   private busy = false;
   constructor(
-    private db: Db,
+    private database: Db,
     private cfg: Config,
     private media: MediaStore,
     private previews: PreviewService,
     private takes: TakeService,
     private teacher: TeacherService,
+    private signal?: AbortSignal,
   ) {}
+  private get db() {
+    assertSignalOwned(this.signal);
+    return this.database;
+  }
+
   recover() {
     this.db
       .prepare(
@@ -32,6 +39,7 @@ export class TakeWorker {
       .get(take.id, take.piece_id);
   }
   async tick() {
+    assertSignalOwned(this.signal);
     if (this.busy) return;
     this.busy = true;
     let take: Take | undefined;
@@ -87,6 +95,7 @@ export class TakeWorker {
         this.cfg.python,
         [this.cfg.analyzer],
         {
+          signal: this.signal,
           timeoutMs: 180000,
           input: JSON.stringify({
             path,
@@ -126,7 +135,7 @@ export class TakeWorker {
         teacherError,
       );
     } catch (e) {
-      if (take && this.exists(take))
+      if (!this.signal?.aborted && take && this.exists(take))
         this.db
           .prepare(
             "UPDATE takes SET analysis_status='failed',error=?,applied_to_points=0,applied_reason='analysis_failed' WHERE id=? AND analysis_status!='succeeded' AND EXISTS (SELECT 1 FROM pieces WHERE pieces.id=takes.piece_id)",

@@ -1,5 +1,7 @@
+import { assertSignalOwned } from "../../runtime-lock.js";
 import { randomUUID } from "node:crypto";
 import {
+  readFile,
   mkdir,
   mkdtemp,
   copyFile,
@@ -14,10 +16,27 @@ import {
 import { constants } from "node:fs";
 import { resolve, join, relative, sep, dirname } from "node:path";
 import { type Db, immediate, now } from "../../db/index.js";
+// Check at invocation, after any awaited argument has resolved.
+export function ownedFs(signal?: AbortSignal) {
+  const guard = <T extends (...args: any[]) => any>(fn: T): T =>
+    ((...args: Parameters<T>) => {
+      assertSignalOwned(signal);
+      return fn(...args);
+    }) as T;
+  return {
+    mkdir: guard(mkdir), mkdtemp: guard(mkdtemp), copyFile: guard(copyFile),
+    writeFile: guard(writeFile), rename: guard(rename), rm: guard(rm),
+    readdir: guard(readdir), lstat: guard(lstat), realpath: guard(realpath),
+    open: guard(open), readFile: guard(readFile),
+    syncDir: (dir: string) => syncDir(dir, signal),
+  };
+}
 const mediaSubtrees = ["sheets", "takes", "sheet-previews"];
 
 /** Read-only guard: never infer that durable media is disposable from an empty DB. */
-export async function assertMediaRecoverySafe(dataDir: string, db?: Db) {
+export async function assertMediaRecoverySafe(dataDir: string, db?: Db, signal?: AbortSignal) {
+  assertSignalOwned(signal);
+  const io = ownedFs(signal);
   if (
     db &&
     db.prepare(
@@ -28,13 +47,14 @@ export async function assertMediaRecoverySafe(dataDir: string, db?: Db) {
     let entries;
     try {
       // Do not follow symlinks, including a subtree/root symlink.
-      if ((await lstat(dir)).isSymbolicLink())
+      if ((await io.lstat(dir)).isSymbolicLink())
         throw new Error("Media symlinks forbidden during recovery");
-      entries = await readdir(dir, { withFileTypes: true });
+      entries = await io.readdir(dir, { withFileTypes: true });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
       throw error;
     }
+    assertSignalOwned(signal);
     for (const entry of entries) {
       if (entry.name.startsWith(".staging-")) continue;
       if (entry.isDirectory()) {
@@ -45,31 +65,41 @@ export async function assertMediaRecoverySafe(dataDir: string, db?: Db) {
   };
   const root = resolve(dataDir, "media");
   try {
-    if ((await lstat(root)).isSymbolicLink())
+    if ((await io.lstat(root)).isSymbolicLink())
       throw new Error("Media root must not be a symlink");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
+  assertSignalOwned(signal);
   for (const subtree of mediaSubtrees) {
     if (await scan(join(root, subtree)))
       throw new Error(
         `Media recovery refused: ${db ? "empty" : "missing"} database with durable media in ${root}. Restore the matching db/app.db from backup or select the correct CADENCE_DATA_DIR, then restart. Media files have been left untouched.`,
       );
   }
+  assertSignalOwned(signal);
 }
 
 export class MediaStore {
   readonly activeUploads = new Set<string>();
   readonly root: string;
   constructor(
-    private db: Db,
+    private database: Db,
     dataDir: string,
+    private signal?: AbortSignal,
   ) {
     this.root = resolve(dataDir, "media");
   }
+  // Re-check ownership on every access, including continuations after awaits.
+  private get db() {
+    assertSignalOwned(this.signal);
+    return this.database;
+  }
+  private get io() { return ownedFs(this.signal); }
   async init() {
     for (const name of mediaSubtrees)
-      await mkdir(join(this.root, name), { recursive: true });
+      await this.io.mkdir(join(this.root, name), { recursive: true });
+    assertSignalOwned(this.signal);
   }
   async path(rel: string) {
     return this.safePath(rel, mediaSubtrees);
@@ -87,14 +117,15 @@ export class MediaStore {
     for (const part of relative(this.root, full).split(sep)) {
       cursor = join(cursor, part);
       try {
-        if ((await lstat(cursor)).isSymbolicLink())
+        if ((await this.io.lstat(cursor)).isSymbolicLink())
           throw new Error("Media symlinks forbidden");
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
       }
     }
-    const root = await realpath(this.root);
+    const root = await this.io.realpath(this.root);
     if (root !== this.root) throw new Error("Media root must not be a symlink");
+    assertSignalOwned(this.signal);
     return full;
   }
   async put<T>(
@@ -114,15 +145,16 @@ export class MediaStore {
     try {
       const staged = await this.path(staging),
         target = await this.path(rel);
-      await writeFile(staged, data, { flag: "wx" });
-      const handle = await open(staged, "r");
+      await this.io.writeFile(staged, data, { flag: "wx" });
+      const handle = await this.io.open(staged, "r");
       try {
+        assertSignalOwned(this.signal);
         await handle.sync();
       } finally {
         await handle.close();
       }
-      await rename(staged, target);
-      await syncDir(dirname(target));
+      await this.io.rename(staged, target);
+      await this.io.syncDir(dirname(target));
       return immediate(this.db, () => {
         const value = commit(id, rel);
         this.db
@@ -131,8 +163,9 @@ export class MediaStore {
         return value;
       });
     } catch (e) {
-      await rm(await this.path(staging), { force: true });
-      await rm(await this.path(rel), { force: true });
+      if (this.signal?.aborted) throw e;
+      await this.io.rm(await this.path(staging), { force: true });
+      await this.io.rm(await this.path(rel), { force: true });
       this.db.prepare("DELETE FROM media_assets WHERE id=?").run(id);
       throw e;
     } finally {
@@ -148,7 +181,7 @@ export class MediaStore {
     this.db
       .prepare("UPDATE media_assets SET state='deleting' WHERE id=?")
       .run(id);
-    await rm(await this.path(row.relative_path), { force: true });
+    await this.io.rm(await this.path(row.relative_path), { force: true });
     this.db.prepare("DELETE FROM media_assets WHERE id=?").run(id);
   }
   async cleanupIncomplete() {
@@ -158,7 +191,7 @@ export class MediaStore {
       )
       .all() as { id: string; relative_path: string }[]) {
       if (this.activeUploads.has(row.relative_path)) continue;
-      await rm(await this.path(row.relative_path), { force: true });
+      await this.io.rm(await this.path(row.relative_path), { force: true });
       this.db.prepare("DELETE FROM media_assets WHERE id=?").run(row.id);
     }
     await this.walk(async (rel, isDir) => {
@@ -166,7 +199,7 @@ export class MediaStore {
         rel.split("/").some((s) => s.startsWith(".staging-")) &&
         !this.activeUploads.has(rel)
       ) {
-        await rm(await this.path(rel), { recursive: isDir, force: true });
+        await this.io.rm(await this.path(rel), { recursive: isDir, force: true });
         return false;
       }
       return true;
@@ -187,47 +220,48 @@ export class MediaStore {
       if (!isDir && !refs.has(rel) && !this.activeUploads.has(rel)) {
         if (!quarantine) {
           const root = await this.safePath(".orphans", [".orphans"]);
-          await mkdir(root, { recursive: true });
+          await this.io.mkdir(root, { recursive: true });
           // An exclusive directory prevents collisions, even within one millisecond.
           quarantine = relative(
             this.root,
-            await mkdtemp(
+            await this.io.mkdtemp(
               join(root, `${new Date().toISOString().replace(/:/g, "-")}-`),
             ),
           );
         }
         const source = await this.path(rel);
         const target = await this.safePath(`${quarantine}/${rel}`, [".orphans"]);
-        await mkdir(dirname(target), { recursive: true });
+        await this.io.mkdir(dirname(target), { recursive: true });
         try {
-          await rename(source, target);
+          await this.io.rename(source, target);
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error;
           // Never remove the source until the exclusive copy is durable.
-          await copyFile(source, target, constants.COPYFILE_EXCL);
-          const handle = await open(target, "r");
+          await this.io.copyFile(source, target, constants.COPYFILE_EXCL);
+          const handle = await this.io.open(target, "r");
           try {
+            assertSignalOwned(this.signal);
             await handle.sync();
           } finally {
             await handle.close();
           }
-          await syncDir(dirname(target));
-          await rm(source);
+          await this.io.syncDir(dirname(target));
+          await this.io.rm(source);
         }
-        await syncDir(dirname(target));
-        await syncDir(dirname(source));
+        await this.io.syncDir(dirname(target));
+        await this.io.syncDir(dirname(source));
       }
       return true;
     });
   }
   private async walk(visit: (rel: string, isDir: boolean) => Promise<boolean>) {
     const walk = async (rel: string) => {
-      for (const entry of await readdir(await this.path(rel), {
+      for (const entry of await this.io.readdir(await this.path(rel), {
         withFileTypes: true,
       })) {
         const next = `${rel}/${entry.name}`;
         if (entry.isSymbolicLink()) {
-          await rm(join(this.root, next), { force: true });
+          await this.io.rm(join(this.root, next), { force: true });
           continue;
         }
         if ((await visit(next, entry.isDirectory())) && entry.isDirectory())
@@ -235,11 +269,14 @@ export class MediaStore {
       }
     };
     for (const dir of mediaSubtrees) await walk(dir);
+    assertSignalOwned(this.signal);
   }
 }
-export async function syncDir(dir: string) {
+export async function syncDir(dir: string, signal?: AbortSignal) {
+  assertSignalOwned(signal);
   const h = await open(dir, "r");
   try {
+    assertSignalOwned(signal);
     await h.sync();
   } finally {
     await h.close();

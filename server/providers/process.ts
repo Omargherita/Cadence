@@ -1,3 +1,4 @@
+import { assertSignalOwned, RuntimeLockError } from "../runtime-lock.js";
 import { spawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 export class ProcessError extends Error {
@@ -12,6 +13,7 @@ export async function runProcess(
   command: string,
   args: string[],
   options: {
+    signal?: AbortSignal;
     cwd?: string;
     timeoutMs?: number;
     maxBytes?: number;
@@ -19,6 +21,7 @@ export async function runProcess(
     env?: NodeJS.ProcessEnv;
   } = {},
 ) {
+  assertSignalOwned(options.signal);
   return await new Promise<{ stdout: string; stderr: string }>(
     (resolve, reject) => {
       const child = spawn(command, args, {
@@ -47,6 +50,10 @@ export async function runProcess(
         group("SIGTERM");
         killer = setTimeout(() => group("SIGKILL"), 1000);
       };
+      const abort = () => stop(options.signal?.reason instanceof Error
+        ? options.signal.reason : new RuntimeLockError("Runtime lock lost"));
+      options.signal?.addEventListener("abort", abort, { once: true });
+      if (options.signal?.aborted) abort();
       const timer = setTimeout(
         () => stop(new ProcessError("Process timed out", true)),
         options.timeoutMs ?? 120000,
@@ -72,6 +79,7 @@ export async function runProcess(
       const finish = (error?: Error) => {
         if (done) return;
         done = true;
+        options.signal?.removeEventListener("abort", abort);
         stdout += stdoutDecoder.end();
         stderr += stderrDecoder.end();
         clearTimeout(timer);

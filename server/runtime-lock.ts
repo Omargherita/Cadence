@@ -13,10 +13,16 @@ export class RuntimeLockError extends Error {
 }
 
 export interface RuntimeLock {
+  readonly signal: AbortSignal;
   readonly dataDir: string;
   readonly held: boolean;
   readonly pid: number | undefined;
   release(): Promise<void>;
+}
+
+export function assertSignalOwned(signal?: AbortSignal): void {
+  if (signal?.aborted)
+    throw signal.reason instanceof Error ? signal.reason : new RuntimeLockError("Runtime lock lost");
 }
 
 /** Linux kernel ownership; never unlink the lock file (including on release). */
@@ -38,17 +44,25 @@ export async function acquireRuntimeLock(
       "/bin/sh", "-c", `trap '' TERM INT HUP; printf '${readyMarker}'; exec /bin/cat >/dev/null`,
     ], { stdio: ["pipe", "pipe", "pipe"] });
     started = true;
+    const controller = new AbortController();
     let failure: Error | undefined;
     let acquired = false;
     let held = false;
     let releasing: Promise<void> | undefined;
+    const lost = () => {
+      held = false;
+      if (acquired && !releasing && !controller.signal.aborted) {
+        controller.abort(new RuntimeLockError(`Runtime lock lost for ${canonical}`));
+        options?.onLost?.();
+      }
+    };
+    holder.once("exit", lost);
     const exited = new Promise<void>((resolve) => {
       holder.once("error", (error) => { failure = error; });
       holder.once("close", () => {
-        held = false;
+        lost();
         active.delete(canonical);
         resolve();
-        if (acquired && !releasing) options?.onLost?.();
       });
     });
     // The pipe can close between release() and end() if the holder died.
@@ -69,6 +83,7 @@ export async function acquireRuntimeLock(
     acquired = true;
     held = true;
     return {
+      signal: controller.signal,
       dataDir: canonical,
       get held() { return held; },
       get pid() { return holder.pid; },

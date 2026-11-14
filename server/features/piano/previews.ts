@@ -1,0 +1,345 @@
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, rm, open } from "node:fs/promises";
+import { join, dirname } from "node:path";
+import sharp from "sharp";
+import { type Db, immediate, now } from "../../db/index.js";
+import { runProcess } from "../../providers/process.js";
+import { MediaStore, syncDir } from "./media-store.js";
+export type Piece = {
+  id: string;
+  title: string;
+  composer: string;
+  genre: string;
+  file_type: "pdf" | "image" | "musicxml" | "mxl" | "none";
+  sheet_asset_id: string | null;
+  page_count: number;
+  total_measures: number;
+  preview_status: string;
+  next_take_number: number;
+  last_applied_take_number: number;
+};
+type Job = {
+  id: string;
+  piece_id: string;
+  expected_pages_json: string;
+  target_paths_json: string;
+  is_initial_job: number;
+  status: string;
+  attempts: number;
+};
+export async function validImage(path: string, pngOnly = false) {
+  try {
+    const b = await readFile(path);
+    if (!b.length || b.length > 40_000_000) return false;
+    if (
+      pngOnly &&
+      !b.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+    )
+      return false;
+    const s = sharp(b, { limitInputPixels: 40_000_000, failOn: "warning" }),
+      m = await s.metadata();
+    if (!m.width || !m.height) return false;
+    await s.raw().toBuffer();
+    return true;
+  } catch {
+    return false;
+  }
+}
+export const initialPages = (piece: Piece) =>
+  Array.from({ length: Math.min(4, piece.page_count) }, (_, i) => i + 1);
+export class PreviewService {
+  private queue: Promise<unknown> = Promise.resolve();
+  private exclusive<T>(fn: () => Promise<T>): Promise<T> {
+    const result = this.queue.then(fn, fn);
+    this.queue = result.catch(() => {});
+    return result;
+  }
+  constructor(
+    private db: Db,
+    private media: MediaStore,
+  ) {}
+  target(pieceId: string, page: number) {
+    return `sheet-previews/${pieceId}/page-${page}.png`;
+  }
+  enqueue(piece: Piece, pages: number[], initial = false) {
+    if (
+      !pages.length ||
+      pages.some((n) => !Number.isInteger(n) || n < 1 || n > piece.page_count)
+    )
+      throw new Error("Invalid preview pages");
+    const existing = this.db
+      .prepare(
+        "SELECT id FROM piece_preview_jobs WHERE piece_id=? AND is_initial_job=? AND status IN ('queued','running')",
+      )
+      .get(piece.id, +initial) as { id: string } | undefined;
+    if (initial && existing) return existing.id;
+    const id = randomUUID();
+    this.db
+      .prepare(
+        "INSERT INTO piece_preview_jobs VALUES(?,?,?,?,?, 'queued',NULL,0,?)",
+      )
+      .run(
+        id,
+        piece.id,
+        JSON.stringify(pages),
+        JSON.stringify(pages.map((p) => this.target(piece.id, p))),
+        +initial,
+        now(),
+      );
+    return id;
+  }
+  async validPage(piece: string, page: number) {
+    const row = this.db
+      .prepare(
+        "SELECT relative_path FROM piece_preview_pages WHERE piece_id=? AND page_number=? AND state='ready'",
+      )
+      .get(piece, page) as { relative_path: string } | undefined;
+    return (
+      !!row &&
+      row.relative_path === this.target(piece, page) &&
+      (await validImage(await this.media.path(row.relative_path), true))
+    );
+  }
+  async recompute(piece: Piece) {
+    if (!["pdf", "image"].includes(piece.file_type)) return;
+    const pages = initialPages(piece);
+    const valid =
+      pages.length > 0 &&
+      (await Promise.all(pages.map((p) => this.validPage(piece.id, p)))).every(
+        Boolean,
+      );
+    immediate(this.db, () => {
+      const failure = this.db
+        .prepare(
+          "SELECT 1 FROM piece_preview_jobs WHERE piece_id=? AND is_initial_job=1 AND attempts>=3 AND status='failed'",
+        )
+        .get(piece.id);
+      this.db
+        .prepare("UPDATE pieces SET preview_status=? WHERE id=?")
+        .run(
+          valid ? "initial_ready" : failure ? "failed" : "pending",
+          piece.id,
+        );
+      if (!valid && !failure && pages.length) this.enqueue(piece, pages, true);
+    });
+  }
+  async reconcile() {
+    // Validate existing ready rows first so corrupt or missing files cannot keep initial_ready.
+    for (const row of this.db
+      .prepare("SELECT * FROM piece_preview_pages")
+      .all() as {
+      piece_id: string;
+      page_number: number;
+      relative_path: string;
+      state: string;
+    }[]) {
+      const valid =
+        row.relative_path === this.target(row.piece_id, row.page_number) &&
+        (await validImage(await this.media.path(row.relative_path), true));
+      if (valid)
+        this.db
+          .prepare(
+            "UPDATE piece_preview_pages SET state='ready' WHERE piece_id=? AND page_number=?",
+          )
+          .run(row.piece_id, row.page_number);
+      else
+        this.db
+          .prepare(
+            "DELETE FROM piece_preview_pages WHERE piece_id=? AND page_number=?",
+          )
+          .run(row.piece_id, row.page_number);
+    }
+    for (const job of this.db
+      .prepare(
+        "SELECT * FROM piece_preview_jobs WHERE status IN ('queued','running')",
+      )
+      .all() as Job[]) {
+      const pages = JSON.parse(job.expected_pages_json) as number[];
+      const paths = JSON.parse(job.target_paths_json) as string[];
+      const valid = await Promise.all(
+        pages.map(
+          async (p, i) =>
+            paths[i] === this.target(job.piece_id, p) &&
+            (await validImage(await this.media.path(paths[i]!), true)),
+        ),
+      );
+      immediate(this.db, () => {
+        pages.forEach((page, i) => {
+          if (valid[i]) this.ready(job.piece_id, page, paths[i]!);
+        });
+        this.db
+          .prepare(
+            "UPDATE piece_preview_jobs SET status=?,error=?,updated_at=? WHERE id=?",
+          )
+          .run(
+            valid.every(Boolean)
+              ? "ready"
+              : job.attempts >= 3
+                ? "failed"
+                : "queued",
+            valid.every(Boolean) ? null : "Recovering missing or invalid pages",
+            now(),
+            job.id,
+          );
+      });
+    }
+    for (const piece of this.db
+      .prepare("SELECT * FROM pieces WHERE file_type IN ('pdf','image')")
+      .all() as Piece[])
+      await this.recompute(piece);
+    // Ordered after jobs and initial-readiness reconciliation.
+    await this.media.cleanupIncomplete();
+    await this.media.sweep();
+  }
+  private ready(id: string, page: number, path: string) {
+    this.db
+      .prepare(
+        "INSERT INTO piece_preview_pages VALUES(?,?,?,'ready') ON CONFLICT(piece_id,page_number) DO UPDATE SET relative_path=excluded.relative_path,state='ready'",
+      )
+      .run(id, page, path);
+  }
+  async runNext() {
+    return this.exclusive(() => this.runNextExclusive());
+  }
+  private async runNextExclusive() {
+    const job = immediate(this.db, () => {
+      const row = this.db
+        .prepare(
+          "SELECT * FROM piece_preview_jobs WHERE status='queued' ORDER BY updated_at LIMIT 1",
+        )
+        .get() as Job | undefined;
+      if (row)
+        this.db
+          .prepare(
+            "UPDATE piece_preview_jobs SET status='running',attempts=attempts+1,updated_at=? WHERE id=?",
+          )
+          .run(now(), row.id);
+      return row;
+    });
+    if (!job) return false;
+    await this.render(job);
+    return true;
+  }
+  private async render(job: Job) {
+    const piece = this.db
+      .prepare("SELECT * FROM pieces WHERE id=?")
+      .get(job.piece_id) as Piece;
+    if (!piece) return;
+    const pages = JSON.parse(job.expected_pages_json) as number[],
+      paths = JSON.parse(job.target_paths_json) as string[];
+    const staging = await this.media.path(
+      `sheet-previews/${piece.id}/.staging-${job.id}`,
+    );
+    try {
+      const asset = this.db
+        .prepare(
+          "SELECT relative_path FROM media_assets WHERE id=? AND state='ready'",
+        )
+        .get(piece.sheet_asset_id) as { relative_path: string } | undefined;
+      if (!asset) throw new Error("Missing sheet");
+      const source = await this.media.path(asset.relative_path);
+      await mkdir(staging, { recursive: true });
+      for (const [i, page] of pages.entries()) {
+        if (paths[i] !== this.target(piece.id, page))
+          throw new Error("Invalid job target");
+        const target = await this.media.path(paths[i]!);
+        // Adopt a file published before a crash without re-rendering it.
+        if (await validImage(target, true)) continue;
+        const output = join(staging, `page-${page}.png`);
+        if (piece.file_type === "pdf")
+          await runProcess(
+            "pdftoppm",
+            [
+              "-f",
+              String(page),
+              "-l",
+              String(page),
+              "-scale-to",
+              "1800",
+              "-singlefile",
+              "-png",
+              source,
+              output.slice(0, -4),
+            ],
+            { timeoutMs: 60000 },
+          );
+        else
+          await sharp(source, { limitInputPixels: 40_000_000 })
+            .png()
+            .toFile(output);
+        if (!(await validImage(output, true)))
+          throw new Error(`Invalid rendered page ${page}`);
+        const h = await open(output, "r");
+        try {
+          await h.sync();
+        } finally {
+          await h.close();
+        }
+        await rename(output, target);
+        await syncDir(dirname(target));
+      }
+      const initial = initialPages(piece);
+      const initialValid =
+        initial.length > 0 &&
+        (
+          await Promise.all(
+            initial.map(async (p) =>
+              pages.includes(p)
+                ? await validImage(
+                    await this.media.path(this.target(piece.id, p)),
+                    true,
+                  )
+                : await this.validPage(piece.id, p),
+            ),
+          )
+        ).every(Boolean);
+      immediate(this.db, () => {
+        pages.forEach((page, i) => this.ready(piece.id, page, paths[i]!));
+        this.db
+          .prepare(
+            "UPDATE piece_preview_jobs SET status='ready',error=NULL,updated_at=? WHERE id=?",
+          )
+          .run(now(), job.id);
+        if (initialValid)
+          this.db
+            .prepare(
+              "UPDATE pieces SET preview_status='initial_ready' WHERE id=?",
+            )
+            .run(piece.id);
+      });
+    } catch (e) {
+      const failed = job.attempts + 1 >= 3;
+      this.db
+        .prepare(
+          "UPDATE piece_preview_jobs SET status=?,error=?,updated_at=? WHERE id=?",
+        )
+        .run(failed ? "failed" : "queued", String(e), now(), job.id);
+      if (job.is_initial_job && failed) await this.recompute(piece);
+    } finally {
+      await rm(staging, { recursive: true, force: true });
+    }
+  }
+  async ensurePages(piece: Piece, pages: number[]) {
+    return this.exclusive(() => this.ensurePagesExclusive(piece, pages));
+  }
+  private async ensurePagesExclusive(piece: Piece, pages: number[]) {
+    const missing: number[] = [];
+    for (const p of pages)
+      if (!(await this.validPage(piece.id, p))) missing.push(p);
+    if (missing.length) {
+      const id = this.enqueue(piece, missing, false);
+      const job = this.db
+        .prepare("SELECT * FROM piece_preview_jobs WHERE id=?")
+        .get(id) as Job;
+      this.db
+        .prepare(
+          "UPDATE piece_preview_jobs SET status='running',attempts=attempts+1 WHERE id=?",
+        )
+        .run(id);
+      await this.render(job);
+    }
+    return (
+      await Promise.all(pages.map((p) => this.validPage(piece.id, p)))
+    ).every(Boolean);
+  }
+}

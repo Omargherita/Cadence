@@ -1,10 +1,10 @@
 [Unit]
-Description=Cadence - Daily SQLite Database Backup Timer
+Description=Daily Cadence v2 backup
 
 [Timer]
-OnCalendar=*-*-* 03:30:00
+OnCalendar=daily
 Persistent=true
-RandomizedDelaySec=5m
+Unit=cadence-backup.service
 
 [Install]
 WantedBy=timers.target

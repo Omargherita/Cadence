@@ -1,0 +1,5 @@
+librosa
+soundfile
+scipy
+numpy
+mido

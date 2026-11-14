@@ -1,20 +1,24 @@
 [Unit]
-Description=Cadence - Personal Life & Repertoire Studio (ASP.NET Core Single-Port Host)
+Description=Cadence v2
 After=network.target
 
 [Service]
 Type=simple
-WorkingDirectory=%h/.local/opt/cadence/deploy/current
-ExecStart=%h/.local/opt/cadence/deploy/current/Cadence.Api
+WorkingDirectory=/home/omar/Development/Projects/Cadence
+ExecStart=/usr/bin/node /home/omar/Development/Projects/Cadence/dist/server/index.js
+Environment=NODE_ENV=production
+Environment=CADENCE_OPENCODE_BIN=/home/omar/.opencode/bin/opencode
+Environment=PATH=/home/omar/.opencode/bin:/usr/local/bin:/usr/bin:/bin
+Environment=CADENCE_DATA_DIR=/home/omar/.local/share/cadence/v2
+Environment=CADENCE_PYTHON_BIN=/home/omar/.local/share/cadence/v2/analyzer-venv/bin/python
+Environment=CADENCE_TZ=Asia/Amman
+Environment=CADENCE_HOST=127.0.0.1
+Environment=CADENCE_PORT=5006
+EnvironmentFile=-/home/omar/.config/cadence/v2.env
 Restart=on-failure
-RestartSec=5s
-
-Environment=ASPNETCORE_ENVIRONMENT=Production
-Environment=ASPNETCORE_URLS=http://127.0.0.1:5006
-EnvironmentFile=-%h/.config/cadence/cadence.env
-
-StandardOutput=journal
-StandardError=journal
+RestartSec=5
+KillMode=control-group
+TimeoutStopSec=240
 
 [Install]
 WantedBy=default.target

@@ -1,10 +1,7 @@
 [Unit]
-Description=Cadence - SQLite Hot Database Backup Service
-After=network.target
+Description=Cadence v2 isolated SQLite and media backup
 
 [Service]
 Type=oneshot
-EnvironmentFile=-%h/.config/cadence/cadence.env
-ExecStart=%h/.local/opt/cadence/deploy/backup-db.sh
-StandardOutput=journal
-StandardError=journal
+Environment=CADENCE_DATA_DIR=/home/omar/.local/share/cadence/v2
+ExecStart=/home/omar/Development/Projects/Cadence/scripts/backup-db.sh

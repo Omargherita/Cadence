@@ -1,0 +1,25 @@
+import { resolve, isAbsolute } from "node:path";
+import { homedir } from "node:os";
+export function config(env: NodeJS.ProcessEnv = process.env) {
+  const dataDir =
+    env.CADENCE_DATA_DIR ?? resolve(homedir(), ".local/share/cadence/v2");
+  const python =
+    env.CADENCE_PYTHON_BIN ?? resolve(dataDir, "analyzer-venv/bin/python");
+  if (
+    !isAbsolute(dataDir) ||
+    !isAbsolute(python) ||
+    dataDir.includes("~") ||
+    python.includes("~")
+  )
+    throw new Error("Runtime paths must be absolute");
+  return {
+    dataDir,
+    python,
+    tz: env.CADENCE_TZ ?? "Asia/Amman",
+    port: Number(env.CADENCE_PORT ?? 5006),
+    host: env.CADENCE_HOST ?? "127.0.0.1",
+    analyzer: resolve("analyzer/analyze.py"),
+    clientDir: resolve("client/dist"),
+  };
+}
+export type Config = ReturnType<typeof config>;

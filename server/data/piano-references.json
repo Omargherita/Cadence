@@ -1,0 +1,5 @@
+[
+  {"id":"abrsm-hands-separate","title":"ABRSM Piano Practice Partner","verified":true,"sourceUrl":"https://www.abrsm.org/en-eg/for-learners/apps-and-practice-tools/piano-practice-partner","supportedClaim":"The practice tool supports slower, separate-hand practice with a recorded partner.","checkedAt":"2026-11-14"},
+  {"id":"abrsm-rhythm-practice","title":"ABRSM Piano Learning Grade 7","verified":true,"sourceUrl":"https://www.abrsm.org/en-us/for-learners/piano-learning/grade7","supportedClaim":"The learning resource proposes rhythmic variants at a moderate tempo for some passages.","checkedAt":"2026-11-14"},
+  {"id":"mental-practice-lead","title":"Performing musicians’ understanding of mental practice and score analysis","verified":false,"sourceUrl":"https://pure.gsmd.ac.uk/en/publications/performing-musicians-understanding-of-the-terms-mental-practice-a/","supportedClaim":null,"note":"Research lead only; no pedagogical claims verified against the full paper."}
+]

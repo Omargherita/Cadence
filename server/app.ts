@@ -1,0 +1,456 @@
+import { randomUUID } from "node:crypto";
+import Fastify, { type FastifyRequest } from "fastify";
+import multipart from "@fastify/multipart";
+import fastifyStatic from "@fastify/static";
+import { existsSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { join, extname } from "node:path";
+import { z } from "zod";
+import { DateTime } from "luxon";
+import { passageSchema, categories } from "../shared/types.js";
+import { config, type Config } from "./config.js";
+import { openDb, type Db } from "./db/index.js";
+import { createProviders } from "./providers/index.js";
+import { taskInput, saveTask, type Task } from "./features/tasks/service.js";
+import {
+  editFutureBaseline,
+  freezeBaseline,
+  weekAt,
+  weekBounds,
+} from "./features/reports/calendar.js";
+import { ReportService } from "./features/reports/service.js";
+import { MediaStore } from "./features/piano/media-store.js";
+import { PreviewService } from "./features/piano/previews.js";
+import { PianoService } from "./features/piano/service.js";
+import { TeacherService } from "./features/teacher/service.js";
+import { TakeService } from "./features/takes/service.js";
+import { TakeWorker } from "./features/takes/worker.js";
+export const retiringWorker = `self.addEventListener('install',event=>event.waitUntil(self.skipWaiting()));
+self.addEventListener('activate',event=>event.waitUntil((async()=>{await Promise.all((await caches.keys()).map(key=>caches.delete(key)));await self.registration.unregister();await self.clients.claim();const clients=await self.clients.matchAll({type:'window',includeUncontrolled:true});await Promise.all(clients.map(client=>client.navigate(client.url)));})()));`;
+const noStore = "no-store, no-cache, must-revalidate";
+const idParam = z.object({ id: z.string().uuid() });
+export async function buildApp(
+  options: {
+    cfg?: Config;
+    db?: Db;
+    workers?: boolean;
+    probeProviders?: boolean;
+  } = {},
+) {
+  const cfg = options.cfg ?? config();
+  const db = options.db ?? openDb(join(cfg.dataDir, "db/app.db"));
+  const app = Fastify({ logger: true, bodyLimit: 30_000_000 });
+  // Runs before parsing, multipart consumption, static dispatch, or any handler.
+  app.addHook("onRequest", async (request, reply) => {
+    let path: string;
+    try {
+      path = decodeURIComponent((request.raw.url ?? "").split("?")[0]!);
+    } catch {
+      return reply.code(400).send({ error: "Malformed path" });
+    }
+    path = path.replace(/\/+/g, "/");
+    if (
+      ["POST", "PUT", "PATCH", "DELETE"].includes(request.method) &&
+      /^\/api(?:\/|$)/i.test(path)
+    ) {
+      if (
+        !path.startsWith("/api/v2/") ||
+        request.headers["x-cadence-client-version"] !== "2"
+      )
+        return reply
+          .code(410)
+          .send({ error: "This client is retired. Reload Cadence v2." });
+    }
+  });
+  app.addHook("onSend", async (request, reply, payload) => {
+    if (request.url.split("?")[0] === "/sw.js")
+      reply.header("Cache-Control", noStore);
+    if (reply.getHeader("content-type")?.toString().includes("text/html"))
+      reply.header("Cache-Control", "no-store");
+    return payload;
+  });
+  await app.register(multipart, {
+    limits: {
+      files: 1,
+      fileSize: 25_000_000,
+      fields: 12,
+      fieldSize: 10000,
+      parts: 13,
+    },
+  });
+  const media = new MediaStore(db, cfg.dataDir);
+  await media.init();
+  const previews = new PreviewService(db, media);
+  // Reconcile and sweep fully before HTTP readiness or take worker recovery.
+  await previews.reconcile();
+  const providers = createProviders();
+  if (options.probeProviders !== false)
+    await Promise.all(providers.map((p) => p.probe()));
+  const reports = new ReportService(db, providers, cfg.tz),
+    piano = new PianoService(db, media, previews),
+    takes = new TakeService(db, media),
+    teacher = new TeacherService(db, media, previews, providers);
+  await teacher.init();
+  const takeWorker = new TakeWorker(db, cfg, media, previews, takes, teacher);
+  takeWorker.recover();
+  app.setErrorHandler((error, request, reply) => {
+    const e = error as Error & { statusCode?: number };
+    const code = error instanceof z.ZodError ? 400 : (e.statusCode ?? 400);
+    request.log.error(error);
+    reply.code(code).send({ error: e.message });
+  });
+  app.get("/sw.js", async (_req, reply) =>
+    reply
+      .type("application/javascript")
+      .header("Service-Worker-Allowed", "/")
+      .header("Cache-Control", noStore)
+      .send(retiringWorker),
+  );
+  app.get("/api/v2/health", async () => ({ ok: true, version: 2 }));
+  app.get("/api/v2/providers", async () =>
+    providers.map((p) => ({ name: p.name, ...p.readiness })),
+  );
+  app.get("/api/v2/tasks", async () =>
+    db.prepare("SELECT * FROM tasks ORDER BY created_at").all(),
+  );
+  app.post("/api/v2/tasks", async (req, reply) =>
+    reply
+      .code(201)
+      .send(saveTask(db, taskInput.parse(req.body), undefined, cfg.tz)),
+  );
+  app.put("/api/v2/tasks/:id", async (req, reply) => {
+    const { id } = idParam.parse(req.params);
+    if (!db.prepare("SELECT 1 FROM tasks WHERE id=?").get(id))
+      return reply.code(404).send({ error: "Task not found" });
+    return saveTask(db, taskInput.parse(req.body), id, cfg.tz);
+  });
+  app.get("/api/v2/weeks/current", async () => {
+    const week = weekAt(DateTime.utc(), cfg.tz);
+    return {
+      weekStart: week.weekStart,
+      baseline: freezeBaseline(db, week.weekStart, cfg.tz),
+    };
+  });
+  app.put("/api/v2/weeks/:week/baseline", async (req) => {
+    const { week } = z.object({ week: z.string() }).parse(req.params);
+    const { taskIds } = z
+      .object({ taskIds: z.array(z.string().uuid()).max(500) })
+      .parse(req.body);
+    const selected = taskIds.map(
+      (id) =>
+        db
+          .prepare(
+            "SELECT * FROM tasks WHERE id=? AND finished=0 AND canceled_at IS NULL",
+          )
+          .get(id) as Task | undefined,
+    );
+    if (selected.some((t) => !t))
+      throw new Error("Baseline contains missing or ineligible task");
+    editFutureBaseline(db, week, selected as Task[], cfg.tz);
+    return { ok: true };
+  });
+  app.get("/api/v2/reports", async () => reports.inbox());
+  app.post("/api/v2/reports", async (req, reply) => {
+    const { weekStart } = z.object({ weekStart: z.string() }).parse(req.body);
+    const bounds = weekBounds(weekStart, cfg.tz);
+    if (bounds.start > DateTime.utc())
+      throw new Error("Cannot report a future week");
+    return reply.code(202).send({ id: reports.enqueue(weekStart, "manual") });
+  });
+  app.post("/api/v2/reports/:id/read", async (req) => ({
+    updated: reports.read(idParam.parse(req.params).id),
+  }));
+  app.get("/api/v2/pieces", async () =>
+    db.prepare("SELECT * FROM pieces ORDER BY created_at").all(),
+  );
+  app.get(
+    "/api/v2/pieces/:id",
+    async (req, reply) =>
+      piano.get(idParam.parse(req.params).id) ??
+      reply.code(404).send({ error: "Piece not found" }),
+  );
+  app.post("/api/v2/pieces", async (req, reply) => {
+    const { fields, file } = await parseUpload(req);
+    const { title } = z
+      .object({ title: z.string().trim().min(1).max(500) })
+      .parse(fields);
+    const metadata = z
+      .object({
+        composer: z.string().trim().max(300).default(""),
+        genre: z.string().trim().max(300).default(""),
+      })
+      .parse(fields);
+    const piece = await piano.create(title, file, metadata);
+    return reply.code(201).send(piece);
+  });
+  app.get("/api/v2/pieces/:id/previews", async (req) =>
+    db
+      .prepare(
+        "SELECT * FROM piece_preview_pages WHERE piece_id=? ORDER BY page_number",
+      )
+      .all(idParam.parse(req.params).id),
+  );
+  app.post("/api/v2/pieces/:id/previews", async (req, reply) => {
+    const piece = piano.get(idParam.parse(req.params).id);
+    if (!piece) return reply.code(404).send({ error: "Piece not found" });
+    const { pages } = z
+      .object({ pages: z.array(z.number().int().positive()).min(1).max(500) })
+      .parse(req.body);
+    return { id: previews.enqueue(piece, pages, false) };
+  });
+  app.post("/api/v2/pieces/:id/teacher", async (req, reply) => {
+    const piece = piano.get(idParam.parse(req.params).id);
+    if (!piece) return reply.code(404).send({ error: "Piece not found" });
+    return teacher.ask(piece, passageSchema.parse(req.body));
+  });
+  app.get("/api/v2/pieces/:id/points", async (req) =>
+    db
+      .prepare(
+        "SELECT * FROM improvement_points WHERE piece_id=? ORDER BY created_at",
+      )
+      .all(idParam.parse(req.params).id),
+  );
+  const pointInput = z.object({
+    text: z.string().trim().min(1).max(4000),
+    category: z.enum(categories),
+    facet: z.enum(["timing", "dynamics", "hand_balance", "pitch"]),
+    status: z.enum(["open", "resolved"]).default("open"),
+    version: z.number().int().positive().optional(),
+  });
+  app.post("/api/v2/pieces/:id/points", async (req, reply) => {
+    const { id } = idParam.parse(req.params);
+    if (!piano.get(id))
+      return reply.code(404).send({ error: "Piece not found" });
+    const point = pointInput.parse(req.body),
+      pointId = randomUUID(),
+      at = new Date().toISOString();
+    db.prepare(
+      "INSERT INTO improvement_points VALUES(?,?,?,?,?,?,1,NULL,?,?)",
+    ).run(
+      pointId,
+      id,
+      point.category,
+      point.facet,
+      point.text,
+      point.status,
+      at,
+      at,
+    );
+    return reply.code(201).send({ id: pointId });
+  });
+  app.put("/api/v2/points/:id", async (req, reply) => {
+    const { id } = idParam.parse(req.params),
+      point = pointInput.parse(req.body);
+    if (!point.version)
+      return reply.code(400).send({ error: "Point version required" });
+    const result = db
+      .prepare(
+        "UPDATE improvement_points SET text=?,category=?,facet=?,status=?,version=version+1,updated_at=? WHERE id=? AND version=?",
+      )
+      .run(
+        point.text,
+        point.category,
+        point.facet,
+        point.status,
+        new Date().toISOString(),
+        id,
+        point.version,
+      );
+    return result.changes
+      ? { ok: true }
+      : reply.code(409).send({ error: "Point changed; reload before editing" });
+  });
+  app.get("/api/v2/pieces/:id/practice", async (req) => {
+    const { id } = idParam.parse(req.params);
+    return {
+      takes: db
+        .prepare(
+          "SELECT * FROM takes WHERE piece_id=? ORDER BY created_at DESC,take_number DESC",
+        )
+        .all(id),
+      consultations: db
+        .prepare(
+          "SELECT * FROM teacher_requests WHERE piece_id=? ORDER BY created_at DESC",
+        )
+        .all(id),
+    };
+  });
+  app.delete("/api/v2/pieces/:id", async (req, reply) => {
+    await piano.delete(idParam.parse(req.params).id);
+    return reply.code(204).send();
+  });
+  app.get("/api/v2/pieces/:id/takes", async (req) =>
+    db
+      .prepare("SELECT * FROM takes WHERE piece_id=? ORDER BY take_number DESC")
+      .all(idParam.parse(req.params).id),
+  );
+  app.post("/api/v2/pieces/:id/takes", async (req, reply) => {
+    const { id } = idParam.parse(req.params);
+    if (!piano.get(id))
+      return reply.code(404).send({ error: "Piece not found" });
+    const { fields, file } = await parseUpload(req);
+    if (!file) throw new Error("Take file required");
+    const ext = extname(file.filename).toLowerCase();
+    const type =
+      ext === ".mid" || ext === ".midi"
+        ? "midi"
+        : ext === ".mp3"
+          ? "mp3"
+          : null;
+    if (!type)
+      return reply
+        .code(422)
+        .send({ error: "Only MIDI and MP3 takes supported" });
+    const passage = passageSchema.parse({
+      passageLabel: fields.passageLabel,
+      measureStart: fields.measureStart ? Number(fields.measureStart) : null,
+      measureEnd: fields.measureEnd ? Number(fields.measureEnd) : null,
+      scorePages: fields.scorePages ?? null,
+    });
+    return reply
+      .code(202)
+      .send(await takes.upload(id, type, file.data, passage));
+  });
+  app.get(
+    "/api/v2/takes/:id",
+    async (req, reply) =>
+      takes.get(idParam.parse(req.params).id) ??
+      reply.code(404).send({ error: "Take not found" }),
+  );
+  app.delete("/api/v2/takes/:id", async (req, reply) => {
+    await takes.delete(idParam.parse(req.params).id);
+    return reply.code(204).send();
+  });
+  app.get("/api/v2/media/:id", async (req, reply) => {
+    const row = db
+      .prepare(
+        "SELECT relative_path FROM media_assets WHERE id=? AND state='ready'",
+      )
+      .get(idParam.parse(req.params).id) as
+      { relative_path: string } | undefined;
+    if (!row) return reply.code(404).send({ error: "Media not found" });
+    const ext = extname(row.relative_path);
+    reply.type(
+      (
+        {
+          ".pdf": "application/pdf",
+          ".png": "image/png",
+          ".jpg": "image/jpeg",
+          ".jpeg": "image/jpeg",
+          ".webp": "image/webp",
+          ".mid": "audio/midi",
+          ".mp3": "audio/mpeg",
+        } as Record<string, string>
+      )[ext] ?? "application/octet-stream",
+    );
+    return reply.send(await readFile(await media.path(row.relative_path)));
+  });
+  app.get("/api/v2/pieces/:id/previews/:page", async (req, reply) => {
+    const { id, page } = z
+      .object({
+        id: z.string().uuid(),
+        page: z.coerce.number().int().positive(),
+      })
+      .parse(req.params);
+    if (!(await previews.validPage(id, page)))
+      return reply.code(404).send({ error: "Preview unavailable" });
+    return reply
+      .type("image/png")
+      .send(await readFile(await media.path(previews.target(id, page))));
+  });
+  if (existsSync(cfg.clientDir))
+    await app.register(fastifyStatic, {
+      root: cfg.clientDir,
+      prefix: "/",
+      setHeaders(reply, path) {
+        if (path.endsWith("index.html"))
+          reply.header("Cache-Control", "no-store");
+      },
+    });
+  else
+    app.get("/", async (_req, reply) =>
+      reply
+        .type("text/html")
+        .send(
+          '<!doctype html><html lang="en"><meta charset="utf-8"><title>Cadence v2</title><p>Cadence v2 server is staged. The frontend will be added in Phase 2.</p></html>',
+        ),
+    );
+  const timers: NodeJS.Timeout[] = [];
+  let previewBusy = false,
+    reportBusy = false;
+  const inFlight = new Set<Promise<unknown>>();
+  const track = (fn: () => Promise<unknown>) => {
+    const promise = fn()
+      .catch((e) => app.log.error(e))
+      .finally(() => inFlight.delete(promise));
+    inFlight.add(promise);
+  };
+  if (options.workers !== false) {
+    reports.schedule();
+    timers.push(setInterval(() => track(() => takeWorker.tick()), 1000));
+    timers.push(
+      setInterval(() => {
+        if (!previewBusy) {
+          previewBusy = true;
+          track(async () => {
+            try {
+              await previews.runNext();
+            } finally {
+              previewBusy = false;
+            }
+          });
+        }
+      }, 1000),
+    );
+    timers.push(
+      setInterval(() => {
+        if (!reportBusy) {
+          reportBusy = true;
+          track(async () => {
+            try {
+              reports.schedule();
+              await reports.tick();
+            } finally {
+              reportBusy = false;
+            }
+          });
+        }
+      }, 5000),
+    );
+  }
+  app.addHook("onClose", async () => {
+    timers.forEach(clearInterval);
+    await Promise.allSettled([...inFlight]);
+    if (!options.db) db.close();
+  });
+  return {
+    app,
+    db,
+    media,
+    previews,
+    providers,
+    reports,
+    piano,
+    takes,
+    teacher,
+    takeWorker,
+  };
+}
+async function parseUpload(req: FastifyRequest) {
+  const fields: Record<string, string> = {};
+  let file: { filename: string; data: Buffer } | undefined;
+  if (!req.isMultipart())
+    return { fields: z.record(z.string(), z.string()).parse(req.body), file };
+  for await (const part of req.parts()) {
+    if (part.type === "file") {
+      const data = await part.toBuffer();
+      if (part.file.truncated) throw new Error("Upload too large");
+      file = { filename: part.filename, data };
+    } else {
+      if (typeof part.value !== "string")
+        throw new Error("Invalid upload field");
+      fields[part.fieldname] = part.value;
+    }
+  }
+  return { fields, file };
+}

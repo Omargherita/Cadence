@@ -4,6 +4,22 @@ import { homedir, tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { z } from "zod";
 import { runProcess, ProcessError } from "./process.js";
+
+function openCodeEnv(configFile?: string): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  for (const key of [
+    "OPENCODE_CONFIG",
+    "OPENCODE_CONFIG_CONTENT",
+    "OPENCODE_CONFIG_DIR",
+    "OPENCODE_PERMISSION",
+    "OPENCODE_DISABLE_PROJECT_CONFIG",
+  ]) delete env[key];
+  if (configFile) env.OPENCODE_CONFIG = configFile;
+  env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ permission: { "*": "deny" } });
+  env.OPENCODE_PERMISSION = JSON.stringify({ "*": "deny" });
+  env.OPENCODE_DISABLE_PROJECT_CONFIG = "true";
+  return env;
+}
 export type ProviderName = "codex" | "antigravity" | "opencode";
 export interface Readiness {
   installed: boolean;
@@ -38,7 +54,10 @@ export class CliProvider {
           : this.name === "opencode"
             ? ["run", "--help"]
             : ["--help"],
-        { timeoutMs: 10000 },
+        {
+          timeoutMs: 10000,
+          env: this.name === "opencode" ? openCodeEnv() : undefined,
+        },
       );
       this.readiness.installed = true;
       const help = stdout + stderr;
@@ -62,7 +81,7 @@ export class CliProvider {
                 "--add-dir",
                 "--disable-slash-commands",
               ]
-            : ["--format", "--auto"];
+            : ["--format", "--standalone"];
       this.readiness.capable = required.every((flag) => help.includes(flag));
       if (!this.readiness.capable)
         this.readiness.error = "Installed CLI is missing required flags";
@@ -91,6 +110,7 @@ export class CliProvider {
       if (this.name === "opencode") {
         const auth = await runProcess(this.command, ["auth", "list"], {
           timeoutMs: 10000,
+          env: openCodeEnv(),
         }).catch(() => null);
         const credentials = auth ? auth.stdout + auth.stderr : "";
         if (
@@ -102,6 +122,7 @@ export class CliProvider {
           return true;
         const models = await runProcess(this.command, ["models"], {
           timeoutMs: 10000,
+          env: openCodeEnv(),
         });
         return /^[\w.-]+\/[^\s]+$/m.test(models.stdout.trim());
       }
@@ -145,6 +166,7 @@ export class CliProvider {
         ...new Set([...readDirs, ...images.map((p) => dirname(p))]),
       ];
       let args: string[];
+      let env: NodeJS.ProcessEnv | undefined;
       if (this.name === "codex")
         args = [
           "exec",
@@ -175,17 +197,29 @@ export class CliProvider {
           "--sandbox",
           ...dirs.flatMap((d) => ["--add-dir", d]),
         ];
-      else
+      else {
+        const configFile = join(cwd, "opencode.json");
+        await writeFile(
+          configFile,
+          JSON.stringify({
+            $schema: "https://opencode.ai/config.json",
+            permission: { "*": "deny" },
+          }),
+          { mode: 0o600 },
+        );
+        env = openCodeEnv(configFile);
         args = [
           "run",
+          "--standalone",
           "--format",
           "json",
-          "--auto",
           `${prompt}\nReturn JSON matching this schema: ${JSON.stringify(strictSchema(z.toJSONSchema(schema)))}`,
         ];
+      }
       const result = await runProcess(this.command, args, {
         cwd,
         timeoutMs: 180000,
+        env,
       });
       let raw: unknown;
       if (this.name === "codex") {

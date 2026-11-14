@@ -18,7 +18,7 @@ it("resolves OpenCode override, home fallback and PATH, probes configured creden
   expect(resolveOpenCode({}, dir)).toBe("opencode");
   await writeFile(
     command,
-    '#!/bin/sh\nif [ "$1" = "run" ] && [ "$2" = "--help" ]; then echo "--format --auto"; elif [ "$1" = "auth" ]; then echo "1 credential: oauth connected"; else echo \'{"type":"text","part":{"type":"text","text":"{\\"ok\\":true}"}}\'; fi\n',
+    '#!/bin/sh\nif [ "$1" = "run" ] && [ "$2" = "--help" ]; then echo "--format --standalone"; elif [ "$1" = "auth" ]; then echo "1 credential: oauth connected"; else echo \'{"type":"text","part":{"type":"text","text":"{\\"ok\\":true}"}}\'; fi\n',
     { mode: 0o700 },
   );
   expect(resolveOpenCode({}, dir)).toBe(command);
@@ -125,11 +125,72 @@ it.each([
   await writeFile(command,
     `#!/usr/bin/node
 const args = process.argv.slice(2);
-if (args[0] === "run") console.log("--format --auto");
+if (args[0] === "run") console.log("--format --standalone");
 else if (args[0] === "auth") console.log(${JSON.stringify(auth)});
 else if (args[0] === "models") console.log(${JSON.stringify(models)});
 `, { mode: 0o700 });
   expect(await new CliProvider("opencode", command).probe()).toMatchObject({
     installed: true, capable: true, configured,
   });
+});
+
+it("rejects OpenCode installations without standalone execution", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "cadence-opencode-legacy-"));
+  dirs.push(dir);
+  const command = join(dir, "opencode");
+  await writeFile(command, '#!/bin/sh\necho "--format --auto"\n', { mode: 0o700 });
+  vi.stubEnv("CADENCE_CONFIGURED_PROVIDERS", "opencode");
+  const provider = new CliProvider("opencode", command);
+  expect(await provider.probe()).toMatchObject({
+    installed: true, configured: true, capable: false,
+    error: "Installed CLI is missing required flags",
+  });
+  await expect(provider.run("Test", z.object({ ok: z.boolean() })))
+    .rejects.toThrow("opencode unavailable or unconfigured");
+});
+
+it("overrides inherited OpenCode configuration for probing and standalone runs", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "cadence-opencode-policy-"));
+  dirs.push(dir);
+  const command = join(dir, "opencode"), log = join(dir, "calls.jsonl");
+  vi.stubEnv("CADENCE_CONFIGURED_PROVIDERS", undefined);
+  vi.stubEnv("OPENCODE_PERMISSION", '{"*":"allow"}');
+  vi.stubEnv("OPENCODE_CONFIG", "/inherited/permissive.json");
+  vi.stubEnv("OPENCODE_CONFIG_CONTENT", '{"permission":{"*":"allow"}}');
+  vi.stubEnv("OPENCODE_CONFIG_DIR", "/inherited/config");
+  vi.stubEnv("OPENCODE_DISABLE_PROJECT_CONFIG", "false");
+  await writeFile(command, `#!/usr/bin/node
+const fs = require('fs');
+const args = process.argv.slice(2), env = process.env;
+const config = env.OPENCODE_CONFIG ? JSON.parse(fs.readFileSync(env.OPENCODE_CONFIG, 'utf8')) : null;
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({args, env, config, cwd:process.cwd()}) + '\\n');
+if (args.includes('--help')) console.log('--format --standalone');
+else if (args[0] === 'auth') console.log('No authenticated integrations');
+else if (args[0] === 'models') console.log('opencode/beam-free');
+else {
+  console.log(JSON.stringify({type:'text',part:{type:'text',text:JSON.stringify({ok:true})}}));
+  console.log(JSON.stringify({type:'step_finish'}));
+}
+`, { mode: 0o700 });
+  const provider = new CliProvider("opencode", command);
+  expect(await provider.probe()).toMatchObject({ capable: true, configured: true });
+  expect(await provider.run("Test", z.object({ ok: z.boolean() }))).toEqual({ ok: true });
+  const calls = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+  expect(calls).toHaveLength(4);
+  for (const call of calls) {
+    expect(call.args).not.toContain("--auto");
+    expect(JSON.parse(call.env.OPENCODE_PERMISSION)).toEqual({ "*": "deny" });
+    expect(JSON.parse(call.env.OPENCODE_CONFIG_CONTENT)).toEqual({ permission: { "*": "deny" } });
+    expect(call.env.OPENCODE_CONFIG_DIR).toBeUndefined();
+    expect(call.env.OPENCODE_DISABLE_PROJECT_CONFIG).toBe("true");
+    expect(call.env.PATH).toBe(process.env.PATH);
+    expect(call.env.HOME).toBe(process.env.HOME);
+  }
+  for (const call of calls.slice(0, -1)) expect(call.env.OPENCODE_CONFIG).toBeUndefined();
+  const run = calls.at(-1);
+  expect(run.args.slice(0, 4)).toEqual(["run", "--standalone", "--format", "json"]);
+  expect(run.env.OPENCODE_CONFIG).toBe(join(run.cwd, "opencode.json"));
+  expect(run.config).toEqual({ $schema: "https://opencode.ai/config.json", permission: { "*": "deny" } });
+  expect(process.env.OPENCODE_PERMISSION).toBe('{"*":"allow"}');
+  expect(process.env.OPENCODE_CONFIG).toBe("/inherited/permissive.json");
 });

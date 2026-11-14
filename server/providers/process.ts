@@ -15,6 +15,7 @@ export async function runProcess(
     timeoutMs?: number;
     maxBytes?: number;
     input?: string;
+    env?: NodeJS.ProcessEnv;
   } = {},
 ) {
   return await new Promise<{ stdout: string; stderr: string }>(
@@ -23,7 +24,7 @@ export async function runProcess(
         cwd: options.cwd,
         detached: true,
         stdio: ["pipe", "pipe", "pipe"],
-        env: { ...process.env },
+        env: options.env ?? { ...process.env },
       });
       let stdout = "",
         stderr = "",

@@ -445,8 +445,8 @@ it.each([false, true])("aborts a live preview subprocess without catch/finally m
   clean.push(() => lock.release());
   const bin = join(f.dir, "bin");
   await mkdir(bin);
-  // Ignore TERM so ownership can transfer while runProcess is escalating the
-  // process group. The marker also proves the real subprocess is running.
+  // Ignore TERM so this exercises forced process-group termination on ownership
+  // loss. The marker also proves the real subprocess is running.
   await writeFile(join(bin, "pdftoppm"), `#!${process.execPath}
 const fs = require('node:fs');
 process.on('SIGTERM', () => {});
@@ -489,6 +489,70 @@ it("rejects an already aborted process signal before spawning", async () => {
   controller.abort(reason);
   await expect(runProcess("/nonexistent/cadence-must-not-spawn", [], { signal: controller.signal })).rejects.toBe(reason);
 });
+
+it.each([false, true])(
+  "kills a TERM-ignoring media writer on ownership abort before its delayed write (timeout grace already started: %s)",
+  async (timeoutFirst) => {
+    const dir = await directory();
+    const staging = join(dir, "media/.staging-aborted-process");
+    await mkdir(staging, { recursive: true });
+    const ready = join(staging, "ready");
+    const termed = join(staging, "termed");
+    const delayed = join(staging, "delayed-write");
+    const lost = gate();
+    const lock = await acquireRuntimeLock(dir, { onLost: lost.resolve });
+    clean.push(() => lock.release());
+    const running = runProcess(process.execPath, ["--eval", `
+      const fs = require('node:fs');
+      const [ready, termed, delayed, timeoutFirst] = process.argv.slice(1);
+      const writeLater = () => setTimeout(() => fs.writeFileSync(delayed, 'stale owner'), 250);
+      process.on('SIGTERM', () => {
+        if (timeoutFirst === 'true') writeLater();
+        fs.writeFileSync(termed, 'SIGTERM received');
+      });
+      if (timeoutFirst !== 'true') writeLater();
+      fs.writeFileSync(ready, String(process.pid));
+      setInterval(() => {}, 1000);
+    `, ready, termed, delayed, String(timeoutFirst)], {
+      signal: lock.signal,
+      timeoutMs: timeoutFirst ? 1000 : 5000,
+    });
+    // Capture rejection immediately, including the old timeout error, so failures
+    // are reported by assertions rather than unhandled promise rejections.
+    const outcome = running.then(() => undefined, (error: unknown) => error);
+    clean.push(async () => {
+      if (!lock.signal.aborted) process.kill(lock.pid!, "SIGKILL");
+      await outcome;
+    });
+    let pid = 0;
+    await vi.waitFor(async () => {
+      pid = Number(await readFile(ready, "utf8"));
+      expect(pid).toBeGreaterThan(0);
+    }, { interval: 5 });
+    if (timeoutFirst) {
+      // The real child acknowledges SIGTERM before ownership is revoked. Its
+      // write is now armed inside the ordinary 1,000 ms escalation window.
+      await vi.waitFor(async () => {
+        expect(await readFile(termed, "utf8")).toBe("SIGTERM received");
+      }, { interval: 5, timeout: 3000 });
+    }
+    process.kill(lock.pid!, "SIGKILL");
+    await lost.promise;
+    await lock.release();
+    const next = await acquireRuntimeLock(dir);
+    clean.push(() => next.release());
+    await writeFile(join(staging, "new-owner"), "live");
+    // Observe beyond the attempted write, but well before the old grace timer.
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    await expect(readFile(delayed)).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await outcome).toBeInstanceOf(RuntimeLockError);
+    expect(() => process.kill(pid, 0)).toThrow();
+    expect(await readFile(join(staging, "new-owner"), "utf8")).toBe("live");
+    if (!timeoutFirst) {
+      await expect(readFile(termed)).rejects.toMatchObject({ code: "ENOENT" });
+    }
+  },
+);
 
 
 it.each([

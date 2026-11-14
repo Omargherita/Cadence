@@ -50,8 +50,15 @@ export async function runProcess(
         group("SIGTERM");
         killer = setTimeout(() => group("SIGKILL"), 1000);
       };
-      const abort = () => stop(options.signal?.reason instanceof Error
-        ? options.signal.reason : new RuntimeLockError("Runtime lock lost"));
+      const abort = () => {
+        // Ownership loss must override an ordinary termination already in its
+        // grace period: the process can still mutate shared files until killed.
+        termination = options.signal?.reason instanceof Error
+          ? options.signal.reason : new RuntimeLockError("Runtime lock lost");
+        clearTimeout(killer);
+        killer = undefined;
+        group("SIGKILL");
+      };
       options.signal?.addEventListener("abort", abort, { once: true });
       if (options.signal?.aborted) abort();
       const timer = setTimeout(
@@ -85,6 +92,7 @@ export async function runProcess(
         clearTimeout(timer);
         if (killer) {
           clearTimeout(killer);
+          killer = undefined;
           group("SIGKILL");
         }
         if (error) reject(error);

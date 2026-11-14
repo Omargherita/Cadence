@@ -20,7 +20,7 @@ import {
   weekBounds,
 } from "./features/reports/calendar.js";
 import { ReportService } from "./features/reports/service.js";
-import { MediaStore } from "./features/piano/media-store.js";
+import { MediaStore, assertMediaRecoverySafe } from "./features/piano/media-store.js";
 import { PreviewService } from "./features/piano/previews.js";
 import { PianoService } from "./features/piano/service.js";
 import { TeacherService } from "./features/teacher/service.js";
@@ -57,7 +57,10 @@ export async function buildApp(
     }
   };
   try {
-    const db = options.db ?? (ownedDb = openDb(join(cfg.dataDir, "db/app.db")));
+    const dbPath = join(cfg.dataDir, "db/app.db");
+    if (!options.db && !existsSync(dbPath))
+      await assertMediaRecoverySafe(cfg.dataDir);
+    const db = options.db ?? (ownedDb = openDb(dbPath));
     const app = Fastify({ logger: true, bodyLimit: 30_000_000 });
     // Runs before parsing, multipart consumption, static dispatch, or any handler.
     app.addHook("onRequest", async (request, reply) => {

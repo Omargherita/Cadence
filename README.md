@@ -29,7 +29,7 @@ CADENCE_RUN_CLI_INTEGRATION=1 npx vitest run tests/providers.test.ts
 
 The replacement `/sw.js` retires legacy workers, purges Cache Storage, unregisters itself, and reloads open tabs. HTML is no-store. Legacy `CadenceLocalDb` queues are inspected read-only and exportable, including attached files; dismissing the banner never deletes or replays records.
 
-Automated acceptance checks use temporary SQLite/media roots. Browser checks use a disposable server on port 15976 with deterministic providers; the opt-in CLI test retains real integration capability. PDF/OSMD browser dependencies are loaded on demand. Startup adopts published previews before sweeping orphan media.
+Automated acceptance checks use temporary SQLite/media roots. Browser checks use a disposable server on port 15976 with deterministic providers; the opt-in CLI test retains real integration capability. PDF/OSMD browser dependencies are loaded on demand. Startup adopts published previews before moving unreferenced media into `media/.orphans/<timestamp>/<relative_path>` for recovery; repeat startups leave quarantine intact. Startup refuses to create a missing database or reconcile an empty media database when durable media exists. Restore the matching `db/app.db` from backup or correct `CADENCE_DATA_DIR` before restarting.
 
 The v2 layout is `client/` (React), `server/` (Fastify), `shared/` (schemas), `analyzer/` (DSP), and `scripts/` (operations). Production runs from `dist/server/index.js` and `client/dist/`; runtime data stays outside the repository.
 

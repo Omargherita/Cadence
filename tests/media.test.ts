@@ -1,6 +1,9 @@
 import { afterEach, expect, it } from "vitest";
-import { mkdir, writeFile, access, readFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { mkdir, writeFile, access, readFile, mkdtemp, rm, readdir } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { buildApp } from "../server/app.js";
+import { config } from "../server/config.js";
+import { dirname, join } from "node:path";
 import sharp from "sharp";
 import { fixture, pdf } from "./helpers.js";
 const clean: (() => Promise<unknown>)[] = [];
@@ -11,6 +14,60 @@ const png = () =>
   sharp({ create: { width: 8, height: 8, channels: 3, background: "#ffffff" } })
     .png()
     .toBuffer();
+const appOptions = (dataDir: string) => ({
+  cfg: config({ CADENCE_DATA_DIR: dataDir }),
+  workers: false,
+  probeProviders: false,
+});
+it("initializes a fresh install without a database or media", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "cadence-fresh-"));
+  clean.push(() => rm(dir, { recursive: true, force: true }));
+  const f = await buildApp(appOptions(dir));
+  clean.push(() => f.app.close());
+  await expect(access(join(dir, "db/app.db"))).resolves.toBeUndefined();
+  expect(f.db.prepare("SELECT COUNT(*) n FROM pieces").get()).toEqual({ n: 0 });
+});
+it.each(["sheets/score.pdf", "takes/nested/take.mid", "sheet-previews/piece/page-1.png"])(
+  "refuses a missing database with durable %s without creating the DB or touching media",
+  async (rel) => {
+    const dir = await mkdtemp(join(tmpdir(), "cadence-missing-db-"));
+    clean.push(() => rm(dir, { recursive: true, force: true }));
+    const file = join(dir, "media", rel);
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, "durable media");
+    const staging = join(dirname(file), ".staging-keep");
+    await writeFile(staging, "staging");
+    await expect(buildApp(appOptions(dir))).rejects.toThrow(/missing database.*Restore the matching db\/app.db/);
+    await expect(access(join(dir, "db/app.db"))).rejects.toThrow();
+    expect(await readFile(file, "utf8")).toBe("durable media");
+    expect(await readFile(staging, "utf8")).toBe("staging");
+    await expect(access(join(dir, "media/.orphans"))).rejects.toThrow();
+  },
+);
+it("refuses to reconcile an empty database and preserves durable and staging media", async () => {
+  const f = await fixture();
+  clean.push(f.close);
+  const files = ["sheets/score.pdf", "takes/take.mid", "sheet-previews/piece/page-1.png", "takes/.staging-keep"];
+  for (const rel of files) {
+    const file = await f.media.path(rel);
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, rel);
+  }
+  const before = f.db.serialize();
+  await expect(f.previews.reconcile()).rejects.toThrow(/empty database.*Restore the matching db\/app.db/);
+  expect(f.db.serialize()).toEqual(before);
+  for (const rel of files)
+    expect(await readFile(await f.media.path(rel), "utf8")).toBe(rel);
+  await expect(access(join(f.media.root, ".orphans"))).rejects.toThrow();
+});
+it("allows an empty database with only staging files to recover", async () => {
+  const f = await fixture();
+  clean.push(f.close);
+  const staging = await f.media.path("takes/.staging-interrupted");
+  await writeFile(staging, "incomplete");
+  await f.previews.reconcile();
+  await expect(access(staging)).rejects.toThrow();
+});
 it.each([1, 4])(
   "recovers crash after %i of the initial page moves before DB commit",
   async (moved) => {
@@ -108,6 +165,7 @@ it("rolls back failed media publication; sweep excludes active uploads and commi
   f.media.activeUploads.add(active);
   await writeFile(await f.media.path(active), "active");
   await writeFile(await f.media.path(orphan), "orphan");
+  await writeFile(await f.media.path("sheets/orphan.pdf"), "orphan score");
   const target = await f.media.path(f.previews.target(piece.id, 1));
   await mkdir(dirname(target), { recursive: true });
   await writeFile(target, await png());
@@ -115,5 +173,25 @@ it("rolls back failed media publication; sweep excludes active uploads and commi
   await expect(access(target)).resolves.toBeUndefined();
   await expect(access(await f.media.path(active))).resolves.toBeUndefined();
   await expect(access(await f.media.path(orphan))).rejects.toThrow();
+  await expect(access(await f.media.path("sheets/orphan.pdf"))).rejects.toThrow();
+  const quarantineRoot = join(f.media.root, ".orphans");
+  const batches = await readdir(quarantineRoot);
+  expect(batches).toHaveLength(1);
+  const quarantined = join(quarantineRoot, batches[0]!);
+  expect(await readFile(join(quarantined, orphan), "utf8")).toBe("orphan");
+  expect(await readFile(join(quarantined, "sheets/orphan.pdf"), "utf8")).toBe("orphan score");
+  await f.previews.reconcile();
+  expect(await readdir(quarantineRoot)).toEqual(batches);
+  expect(await readFile(join(quarantined, orphan), "utf8")).toBe("orphan");
+  expect(await readFile(join(quarantined, "sheets/orphan.pdf"), "utf8")).toBe("orphan score");
+  await expect(access(target)).resolves.toBeUndefined();
+  await expect(access(await f.media.path(active))).resolves.toBeUndefined();
   expect(f.piano.get(piece.id)!.preview_status).toBe("initial_ready");
+});
+
+it("restricts media paths to valid media subtrees", async () => {
+  const f = await fixture();
+  clean.push(f.close);
+  for (const rel of ["../outside", ".orphans/saved.mid", "other/file", "takes/../../outside"])
+    await expect(f.media.path(rel)).rejects.toThrow("Unsafe media path");
 });

@@ -4,7 +4,7 @@ import { join, dirname } from "node:path";
 import sharp from "sharp";
 import { type Db, immediate, now } from "../../db/index.js";
 import { runProcess } from "../../providers/process.js";
-import { MediaStore, syncDir } from "./media-store.js";
+import { MediaStore, syncDir, assertMediaRecoverySafe } from "./media-store.js";
 export type Piece = {
   id: string;
   title: string;
@@ -124,6 +124,7 @@ export class PreviewService {
     });
   }
   async reconcile() {
+    await assertMediaRecoverySafe(dirname(this.media.root), this.db);
     // Validate existing ready rows first so corrupt or missing files cannot keep initial_ready.
     for (const row of this.db
       .prepare("SELECT * FROM piece_preview_pages")

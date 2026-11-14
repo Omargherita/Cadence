@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import {
   mkdir,
+  mkdtemp,
+  copyFile,
   writeFile,
   rename,
   rm,
@@ -9,8 +11,53 @@ import {
   realpath,
   open,
 } from "node:fs/promises";
+import { constants } from "node:fs";
 import { resolve, join, relative, sep, dirname } from "node:path";
 import { type Db, immediate, now } from "../../db/index.js";
+const mediaSubtrees = ["sheets", "takes", "sheet-previews"];
+
+/** Read-only guard: never infer that durable media is disposable from an empty DB. */
+export async function assertMediaRecoverySafe(dataDir: string, db?: Db) {
+  if (
+    db &&
+    db.prepare(
+      "SELECT 1 FROM media_assets UNION ALL SELECT 1 FROM pieces UNION ALL SELECT 1 FROM piece_preview_pages LIMIT 1",
+    ).get()
+  ) return;
+  const scan = async (dir: string): Promise<boolean> => {
+    let entries;
+    try {
+      // Do not follow symlinks, including a subtree/root symlink.
+      if ((await lstat(dir)).isSymbolicLink())
+        throw new Error("Media symlinks forbidden during recovery");
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw error;
+    }
+    for (const entry of entries) {
+      if (entry.name.startsWith(".staging-")) continue;
+      if (entry.isDirectory()) {
+        if (await scan(join(dir, entry.name))) return true;
+      } else return true;
+    }
+    return false;
+  };
+  const root = resolve(dataDir, "media");
+  try {
+    if ((await lstat(root)).isSymbolicLink())
+      throw new Error("Media root must not be a symlink");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  for (const subtree of mediaSubtrees) {
+    if (await scan(join(root, subtree)))
+      throw new Error(
+        `Media recovery refused: ${db ? "empty" : "missing"} database with durable media in ${root}. Restore the matching db/app.db from backup or select the correct CADENCE_DATA_DIR, then restart. Media files have been left untouched.`,
+      );
+  }
+}
+
 export class MediaStore {
   readonly activeUploads = new Set<string>();
   readonly root: string;
@@ -21,13 +68,17 @@ export class MediaStore {
     this.root = resolve(dataDir, "media");
   }
   async init() {
-    for (const name of ["sheets", "takes", "sheet-previews"])
+    for (const name of mediaSubtrees)
       await mkdir(join(this.root, name), { recursive: true });
   }
   async path(rel: string) {
+    return this.safePath(rel, mediaSubtrees);
+  }
+  private async safePath(rel: string, subtrees: string[]) {
     const full = resolve(this.root, rel);
     if (
       !rel ||
+      !subtrees.includes(relative(this.root, full).split(sep)[0]!) ||
       relative(this.root, full).startsWith("..") ||
       full === this.root
     )
@@ -131,9 +182,41 @@ export class MediaStore {
           .all() as { relative_path: string }[]
       ).map((r) => r.relative_path),
     );
+    let quarantine: string | undefined;
     await this.walk(async (rel, isDir) => {
-      if (!isDir && !refs.has(rel) && !this.activeUploads.has(rel))
-        await rm(await this.path(rel), { force: true });
+      if (!isDir && !refs.has(rel) && !this.activeUploads.has(rel)) {
+        if (!quarantine) {
+          const root = await this.safePath(".orphans", [".orphans"]);
+          await mkdir(root, { recursive: true });
+          // An exclusive directory prevents collisions, even within one millisecond.
+          quarantine = relative(
+            this.root,
+            await mkdtemp(
+              join(root, `${new Date().toISOString().replace(/:/g, "-")}-`),
+            ),
+          );
+        }
+        const source = await this.path(rel);
+        const target = await this.safePath(`${quarantine}/${rel}`, [".orphans"]);
+        await mkdir(dirname(target), { recursive: true });
+        try {
+          await rename(source, target);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error;
+          // Never remove the source until the exclusive copy is durable.
+          await copyFile(source, target, constants.COPYFILE_EXCL);
+          const handle = await open(target, "r");
+          try {
+            await handle.sync();
+          } finally {
+            await handle.close();
+          }
+          await syncDir(dirname(target));
+          await rm(source);
+        }
+        await syncDir(dirname(target));
+        await syncDir(dirname(source));
+      }
       return true;
     });
   }
@@ -151,7 +234,7 @@ export class MediaStore {
           await walk(next);
       }
     };
-    for (const dir of ["sheets", "takes", "sheet-previews"]) await walk(dir);
+    for (const dir of mediaSubtrees) await walk(dir);
   }
 }
 export async function syncDir(dir: string) {

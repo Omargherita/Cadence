@@ -69,6 +69,96 @@ function verifyDb(path: string) {
   } finally { db.close(); }
 }
 
+async function unitSection(name: string, section: string) {
+  const text = await readFile(resolve("deploy/systemd", name), "utf8");
+  let current = "";
+  return text.split(/\r?\n/).map((line) => line.trim()).filter((line) => {
+    if (line.startsWith("[")) current = line;
+    return current === `[${section}]` && !!line && !/^[#;\[]/.test(line);
+  });
+}
+async function backupCommand() {
+  const service = await unitSection("cadence-backup.service", "Service");
+  const commands = service.filter((line) => line.startsWith("ExecStart="));
+  expect(commands).toEqual(["ExecStart=/home/omar/Development/Projects/Cadence/scripts/backup-db.sh"]);
+  return commands[0]!.slice("ExecStart=".length);
+}
+
+it("defines a oneshot online backup service with runtime environment overrides and no server lifecycle coupling", async () => {
+  const service = await unitSection("cadence-backup.service", "Service");
+  expect(service).toContain("Type=oneshot");
+  expect(service).toContain("Environment=CADENCE_DATA_DIR=/home/omar/.local/share/cadence/v2");
+  expect(service).toContain("EnvironmentFile=-/home/omar/.config/cadence/v2.env");
+  const command = await backupCommand();
+  expect(command).toBe(script);
+  const info = await stat(command);
+  expect(info.isFile()).toBe(true);
+  expect(info.mode & 0o777).toBe(0o755);
+  const active = [
+    ...await unitSection("cadence-backup.service", "Unit"),
+    ...service,
+  ].join("\n");
+  expect(active).not.toMatch(/^(?:Conflicts|PartOf|BindsTo)\s*=/m);
+  expect(active).not.toMatch(/systemctl\b[^\n]*\b(?:stop|restart|try-restart|reload-or-restart|reload-or-try-restart)\b[^\n]*\bcadence\.service\b/);
+  // All lifecycle commands must be absent; ExecStart invokes the online script directly.
+  expect(service.filter((line) => /^Exec/.test(line))).toEqual([`ExecStart=${command}`]);
+});
+
+it("schedules persistent daily backups through the backup service", async () => {
+  const timer = await unitSection("cadence-backup.timer", "Timer");
+  expect(timer).toContain("OnCalendar=daily");
+  expect(timer).toContain("Persistent=true");
+  expect(timer).toContain("Unit=cadence-backup.service");
+  expect(await unitSection("cadence-backup.timer", "Install")).toContain("WantedBy=timers.target");
+});
+
+it("executes the scheduled service command with zero downtime while the live server owns its runtime lock", async () => {
+  const command = await backupCommand();
+  const dir = await root();
+  const backups = join(await root(), "scheduled backups");
+  const system = await buildApp({ cfg: config({ CADENCE_DATA_DIR: dir }), workers: false, probeProviders: false });
+  cleanup.push(() => system.app.close());
+  const address = await system.app.listen({ host: "127.0.0.1", port: 0 });
+  expect(system.db.pragma("journal_mode", { simple: true })).toBe("wal");
+  const rel = "takes/scheduled.mid";
+  asset(system.db, rel);
+  await file(dir, rel);
+  const lockPath = join(dir, ".runtime.lock");
+  const lockInode = (await stat(lockPath)).ino;
+  const assertLive = async () => {
+    const response = await fetch(`${address}/api/v2/pieces`);
+    expect(response.status).toBe(200);
+    await response.arrayBuffer();
+    expect(await exec("flock", ["-n", lockPath, "true"]).then(() => 0, () => 1)).toBe(1);
+    expect((await stat(lockPath)).ino).toBe(lockInode);
+  };
+  await assertLive();
+  let finished = false;
+  const execution = exec(command, [], {
+    env: { ...process.env, CADENCE_DATA_DIR: dir, CADENCE_BACKUP_DIR: backups }, timeout: 15_000,
+  }).finally(() => { finished = true; });
+  let probes = 0;
+  try {
+    do {
+      await assertLive();
+      probes++;
+    } while (!finished);
+  } finally {
+    // Always reap the command before cleanup closes the server or removes its data.
+    await execution;
+  }
+  expect(probes).toBeGreaterThan(0);
+  await assertLive();
+  const dest = await bundle(backups);
+  verifyDb(join(dest, "app.db"));
+  expect(await readFile(join(dest, "media", rel), "utf8")).toBe(rel);
+  const snapshot = new Database(join(dest, "app.db"), { readonly: true });
+  try {
+    expect(snapshot.prepare("SELECT relative_path FROM media_assets WHERE state='ready'").all()).toEqual([{ relative_path: rel }]);
+  } finally { snapshot.close(); }
+  expect(await entries(join(dir, "backups"))).toEqual([]);
+});
+
 it("publishes a complete snapshot bundle with only referenced durable media and preserved metadata", async () => {
   const { dir, db } = await fixture();
   for (const rel of ["sheets/score ' one.pdf", "takes/nested/take.mid"]) {

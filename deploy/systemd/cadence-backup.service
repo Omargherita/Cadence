@@ -4,4 +4,5 @@ Description=Cadence v2 isolated SQLite and media backup
 [Service]
 Type=oneshot
 Environment=CADENCE_DATA_DIR=/home/omar/.local/share/cadence/v2
+EnvironmentFile=-/home/omar/.config/cadence/v2.env
 ExecStart=/home/omar/Development/Projects/Cadence/scripts/backup-db.sh

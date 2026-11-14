@@ -1,11 +1,12 @@
 import type { Coverage, Passage } from "../../../shared/types.js";
 import type { Db } from "../../db/index.js";
 import { MediaStore } from "./media-store.js";
+import type { ScoreMeasure } from "./musicxml.js";
 import { type Piece, PreviewService, validImage } from "./previews.js";
 export type ScoreContext = {
   coverage: Coverage;
   images: string[];
-  measures: unknown[];
+  measures: (ScoreMeasure & { measureNumber: number })[];
 };
 export function parsePages(
   value: string | null,
@@ -71,7 +72,7 @@ export async function selectScoreCoverage(
       images: [],
       measures: rows.map((r) => ({
         measureNumber: r.measure_number,
-        ...JSON.parse(r.content_json),
+        ...(JSON.parse(r.content_json) as ScoreMeasure),
       })),
     };
   }

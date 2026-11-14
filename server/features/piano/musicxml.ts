@@ -12,8 +12,19 @@ export type ScoreMeasure = {
   parts: { partId: string; notes: ScoreNote[]; markings: unknown[] }[];
 };
 const list = (v: any): any[] => (v == null ? [] : Array.isArray(v) ? v : [v]);
-const number = (v: any, fallback = 0) =>
-  Number.isFinite(Number(v)) ? Number(v) : fallback;
+const text = (v: unknown): string => {
+  if (v !== null && typeof v === "object" && "#text" in v)
+    return text(v["#text"]);
+  return typeof v === "string" || typeof v === "number"
+    ? String(v).trim()
+    : "";
+};
+const number = (v: unknown, fallback = 0): number => {
+  const scalar = text(v);
+  return scalar !== "" && Number.isFinite(Number(scalar))
+    ? Number(scalar)
+    : fallback;
+};
 const parser = new XMLParser({
   ignoreAttributes: false,
   attributeNamePrefix: "@_",
@@ -58,7 +69,7 @@ export async function parseScore(
   data: Buffer,
   zipped: boolean,
 ): Promise<ScoreMeasure[]> {
-  let text = data.toString("utf8");
+  let xmlText = data.toString("utf8");
   if (zipped) {
     const zip = await JSZip.loadAsync(data, {
       checkCRC32: false,
@@ -99,9 +110,9 @@ export async function parseScore(
       throw new Error("Invalid MXL root");
     const file = zip.file(path);
     if (!file) throw new Error("MXL score missing");
-    text = await boundedZipText(file);
+    xmlText = await boundedZipText(file);
   }
-  const xml = safeXml(text);
+  const xml = safeXml(xmlText);
   const score = xml["score-partwise"];
   if (!score) throw new Error("Only partwise MusicXML is supported");
   // Preserve child ordering for note/chord/backup/forward cursor semantics.
@@ -109,8 +120,9 @@ export async function parseScore(
     preserveOrder: true,
     ignoreAttributes: false,
     attributeNamePrefix: "@_",
+    parseTagValue: false,
     processEntities: false,
-  }).parse(text) as any[];
+  }).parse(xmlText) as any[];
   const root =
     ordered.find((n) => n["score-partwise"])?.["score-partwise"] ?? [];
   const result: ScoreMeasure[] = [];
@@ -156,20 +168,37 @@ export async function parseScore(
           return obj;
         };
         const v = convert(entry[key]);
-        if (key === "attributes")
-          divisions = number(v.divisions, divisions) || divisions;
-        if (key === "backup") cursor -= number(v.duration) / divisions;
-        if (key === "forward") cursor += number(v.duration) / divisions;
+        if (key === "attributes" && "divisions" in v) {
+          divisions = number(v.divisions, Number.NaN);
+          if (!Number.isFinite(divisions) || divisions <= 0)
+            throw new Error("Invalid score divisions");
+        }
+        if (key === "backup" || key === "forward") {
+          const rawDuration = number(v.duration, Number.NaN);
+          if (!Number.isFinite(rawDuration) || rawDuration < 0)
+            throw new Error("Invalid score timing");
+          cursor += (key === "backup" ? -1 : 1) * rawDuration / divisions;
+        }
         if (key === "direction" || key === "barline")
           markings.push({ type: key, ...v });
         if (key === "note") {
+          const unpitched = "unpitched" in v;
           const rest = "rest" in v,
             chord = "chord" in v,
-            duration = number(v.duration) / divisions,
             onset = chord ? lastOnset : cursor;
-          const step = String(v.pitch?.step ?? ""),
-            alter = number(v.pitch?.alter),
-            octave = number(v.pitch?.octave, -1);
+          if (Number(rest) + Number(unpitched) + Number("pitch" in v) > 1)
+            throw new Error("Invalid score pitch");
+          const rawDuration = "grace" in v && v.duration === undefined
+            ? 0
+            : number(v.duration, Number.NaN);
+          if (!Number.isFinite(rawDuration) || rawDuration < 0)
+            throw new Error("Invalid score timing");
+          const duration = rawDuration / divisions;
+          const step = text(v.pitch?.step),
+            alter = v.pitch?.alter === undefined
+              ? 0
+              : number(v.pitch.alter, Number.NaN),
+            octave = number(v.pitch?.octave, Number.NaN);
           const base: Record<string, number> = {
             C: 0,
             D: 2,
@@ -179,18 +208,23 @@ export async function parseScore(
             A: 9,
             B: 11,
           };
-          const midi = rest
+          if (!rest && !unpitched && (
+            !Object.hasOwn(base, step) ||
+            !Number.isInteger(octave) ||
+            !Number.isFinite(alter)
+          )) throw new Error("Invalid score pitch");
+          const midi = rest || unpitched
             ? null
-            : step in base
+            : Object.hasOwn(base, step)
               ? (octave + 1) * 12 + base[step]! + alter
               : null;
-          if (!rest && (midi === null || midi < 0 || midi > 127))
+          if (!rest && !unpitched && (midi === null || midi < 0 || midi > 127))
             throw new Error("Invalid score pitch");
           if (onset < 0 || duration < 0)
             throw new Error("Invalid score timing");
           notes.push({
-            voice: String(v.voice ?? "1"),
-            pitch: rest
+            voice: text(v.voice) || "1",
+            pitch: rest || unpitched
               ? null
               : `${step}${alter === 1 ? "#" : alter === -1 ? "b" : alter ? String(alter) : ""}${octave}`,
             midi,
@@ -201,7 +235,7 @@ export async function parseScore(
           if (v.notations)
             markings.push({
               type: "notations",
-              voice: String(v.voice ?? "1"),
+              voice: text(v.voice) || "1",
               onsetBeat: onset,
               value: v.notations,
             });

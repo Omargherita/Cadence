@@ -4,10 +4,198 @@ import { join } from "node:path";
 import { fixture, midi, passage, analysis } from "./helpers.js";
 import { buildApp } from "../server/app.js";
 import { config } from "../server/config.js";
+import { parseScore, type ScoreNote } from "../server/features/piano/musicxml.js";
+import { selectScoreCoverage } from "../server/features/piano/coverage.js";
 const clean: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
   for (const fn of clean.splice(0).reverse()) await fn();
 });
+const scoreXml = (contents: string) => Buffer.from(
+  `<score-partwise><part id="P1"><measure number="1">${contents}</measure></part></score-partwise>`,
+);
+
+async function expectMusicxmlCoverage(data: Buffer, notes: ScoreNote[]) {
+  const parsed = await parseScore(data, false);
+  expect(parsed[0]!.parts[0]!.notes).toEqual(notes);
+  const f = await fixture();
+  clean.push(f.close);
+  const piece = await f.piano.create("Scalar regression", {
+    filename: "score.musicxml",
+    data,
+  });
+  expect(piece.total_measures).toBe(parsed.length);
+  const coverage = await selectScoreCoverage(
+    f.db, f.media, f.previews, piece, passage,
+  );
+  expect(coverage).toEqual({
+    coverage: "full_musicxml",
+    images: [],
+    measures: parsed.map((measure, i) => ({ measureNumber: i + 1, ...measure })),
+  });
+  return parsed;
+}
+
+it("unwraps attributed MusicXML scalars and preserves voices and cursor movements in coverage", async () => {
+  const data = scoreXml(`
+    <attributes><divisions color="#000">4</divisions></attributes>
+    <note><pitch><step color="#000">C</step><octave font-size="10">4</octave><alter color="#000">1</alter></pitch>
+      <duration default-x="10">2</duration><voice color="#000">02</voice><notations><staccato/></notations></note>
+    <note><chord/><pitch><step color="#000">E</step><alter color="#000">-1</alter><octave font-size="10">4</octave></pitch>
+      <duration default-x="10">1</duration><voice color="#000">02</voice></note>
+    <backup><duration default-x="10">2</duration></backup>
+    <forward><duration default-x="10">1</duration></forward>
+    <note><rest/><duration default-x="10">1</duration><voice color="#000">2</voice></note>
+    <note><pitch><step>F</step><octave>4</octave></pitch><duration default-x="10">2</duration>
+      <voice color="#000"/><notations><tenuto/></notations></note>
+    <note><pitch><step>G</step><octave>4</octave></pitch><duration>1</duration><notations><accent/></notations></note>
+  `);
+  const parsed = await expectMusicxmlCoverage(data, [
+    { pitch: "C#4", midi: 61, onsetBeat: 0, durationBeats: 0.5, voice: "02", isRest: false },
+    { pitch: "Eb4", midi: 63, onsetBeat: 0, durationBeats: 0.25, voice: "02", isRest: false },
+    { pitch: null, midi: null, onsetBeat: 0.25, durationBeats: 0.25, voice: "2", isRest: true },
+    { pitch: "F4", midi: 65, onsetBeat: 0.5, durationBeats: 0.5, voice: "1", isRest: false },
+    { pitch: "G4", midi: 67, onsetBeat: 1, durationBeats: 0.25, voice: "1", isRest: false },
+  ]);
+  expect(parsed[0]!.parts[0]!.markings).toEqual([
+    { type: "notations", voice: "02", onsetBeat: 0, value: { staccato: "" } },
+    { type: "notations", voice: "1", onsetBeat: 0.5, value: { tenuto: "" } },
+    { type: "notations", voice: "1", onsetBeat: 1, value: { accent: "" } },
+  ]);
+});
+
+it("preserves chorded and unchorded unpitched timing without inventing pitches in coverage", async () => {
+  const unpitched = "<unpitched><display-step>C</display-step><display-octave>4</display-octave></unpitched>";
+  await expectMusicxmlCoverage(scoreXml(`
+    <attributes><divisions>4</divisions></attributes>
+    <note>${unpitched}<duration>2</duration><voice color="#000">2</voice></note>
+    <note><chord/>${unpitched}<duration>1</duration><voice>2</voice></note>
+    <note><pitch><step>D</step><octave>4</octave></pitch><duration>1</duration></note>
+    <note><chord/>${unpitched}<duration>4</duration></note>
+    <note>${unpitched}<duration default-x="10">3</duration><voice/></note>
+    <note><pitch><step>E</step><octave>4</octave></pitch><duration>2</duration></note>
+  `), [
+    { pitch: null, midi: null, onsetBeat: 0, durationBeats: 0.5, voice: "2", isRest: false },
+    { pitch: null, midi: null, onsetBeat: 0, durationBeats: 0.25, voice: "2", isRest: false },
+    { pitch: "D4", midi: 62, onsetBeat: 0.5, durationBeats: 0.25, voice: "1", isRest: false },
+    { pitch: null, midi: null, onsetBeat: 0.5, durationBeats: 1, voice: "1", isRest: false },
+    { pitch: null, midi: null, onsetBeat: 0.75, durationBeats: 0.75, voice: "1", isRest: false },
+    { pitch: "E4", midi: 64, onsetBeat: 1.5, durationBeats: 0.5, voice: "1", isRest: false },
+  ]);
+});
+
+it("allows grace notes without duration and defaults empty or nonscalar voices", async () => {
+  await expectMusicxmlCoverage(scoreXml(`
+    <attributes><divisions color="#000">2</divisions></attributes>
+    <note><grace/><pitch><step>C</step><octave font-size="10">4</octave><alter color="#000">1</alter></pitch>
+      <voice><unexpected/></voice></note>
+    <note><pitch><step>D</step><octave>4</octave></pitch>
+      <duration default-x="10">2</duration><voice> </voice></note>
+  `), [
+    { pitch: "C#4", midi: 61, onsetBeat: 0, durationBeats: 0, voice: "1", isRest: false },
+    { pitch: "D4", midi: 62, onsetBeat: 0, durationBeats: 1, voice: "1", isRest: false },
+  ]);
+});
+
+it.each([
+  "",
+  '<octave/>',
+  '<octave color="#000"/>',
+  '<octave>not-a-number</octave>',
+  '<octave><unexpected/></octave>',
+  '<octave>4.5</octave>',
+  '<octave>Infinity</octave>',
+])("rejects missing, empty or invalid octaves: %s", async (octave) => {
+  await expect(parseScore(scoreXml(`
+    <note><pitch><step>C</step>${octave}</pitch><duration>1</duration></note>
+  `), false)).rejects.toThrow("Invalid score pitch");
+});
+
+it.each([
+  '<alter/>',
+  '<alter color="#000"/>',
+  '<alter>not-a-number</alter>',
+  '<alter><unexpected/></alter>',
+  '<alter>Infinity</alter>',
+])("rejects empty or invalid explicit alters: %s", async (alter) => {
+  await expect(parseScore(scoreXml(`
+    <note><pitch><step>C</step><octave>4</octave>${alter}</pitch><duration>1</duration></note>
+  `), false)).rejects.toThrow("Invalid score pitch");
+});
+
+it.each([
+  '<rest/><unpitched/>',
+  '<rest/><pitch><step>C</step><octave>4</octave></pitch>',
+  '<unpitched/><pitch><step>C</step><octave>4</octave></pitch>',
+  '<rest/><unpitched/><pitch><step>C</step><octave>4</octave></pitch>',
+])("rejects conflicting note types: %s", async (pitch) => {
+  await expect(parseScore(scoreXml(`<note>${pitch}<duration>1</duration></note>`), false))
+    .rejects.toThrow("Invalid score pitch");
+});
+
+const invalidDurations = [
+  "",
+  '<duration/>',
+  '<duration default-x="10"/>',
+  '<duration>not-a-number</duration>',
+  '<duration><unexpected/></duration>',
+  '<duration>Infinity</duration>',
+  '<duration>-1</duration>',
+];
+it.each(["note", "backup", "forward"])("rejects invalid durations on %s", async (tag) => {
+  for (const duration of invalidDurations) {
+    const contents = tag === "note"
+      ? `<note><pitch><step>C</step><octave>4</octave></pitch>${duration}</note>`
+      : `<${tag}>${duration}</${tag}>`;
+    await expect(parseScore(scoreXml(contents), false), contents)
+      .rejects.toThrow("Invalid score timing");
+  }
+});
+
+it.each(invalidDurations.slice(1))("rejects invalid explicit grace durations: %s", async (duration) => {
+  await expect(parseScore(scoreXml(`
+    <note><grace/><pitch><step>C</step><octave>4</octave></pitch>${duration}</note>
+  `), false)).rejects.toThrow("Invalid score timing");
+});
+
+it.each(["0", "-4", "", "not-a-number", "<unexpected/>", "Infinity"])(
+  "rejects invalid attributed divisions %j", async (divisions) => {
+    await expect(parseScore(scoreXml(`
+      <attributes><divisions color="#000">${divisions}</divisions></attributes>
+      <note><rest/><duration>1</duration></note>
+    `), false)).rejects.toThrow("Invalid score divisions");
+  },
+);
+
+it("rejects a self-closing attributed divisions element", async () => {
+  await expect(parseScore(scoreXml(`
+    <attributes><divisions color="#000"/></attributes>
+    <note><rest/><duration>1</duration></note>
+  `), false)).rejects.toThrow("Invalid score divisions");
+});
+
+it.each([
+  "",
+  "<pitch><step color='#000'/><octave>4</octave></pitch>",
+  "<pitch><step><unexpected/></step><octave>4</octave></pitch>",
+  "<pitch><step>H</step><octave>4</octave></pitch>",
+  "<pitch><step>C</step><octave>-2</octave></pitch>",
+  "<pitch><step>C</step><octave>10</octave></pitch>",
+])("rejects notes without a valid pitch, rest or unpitched element: %s", async (pitch) => {
+  const data = scoreXml(`<note>${pitch}<duration>1</duration></note>`);
+  await expect(parseScore(data, false)).rejects.toThrow("Invalid score pitch");
+  const f = await fixture();
+  clean.push(f.close);
+  await expect(f.piano.create("Invalid pitch", { filename: "score.musicxml", data }))
+    .rejects.toThrow("Invalid score pitch");
+});
+
+it.each([
+  '<backup><duration default-x="10">1</duration></backup><note><unpitched/><duration>1</duration></note>',
+  '<note><unpitched/><duration default-x="10">-1</duration></note>',
+])("validates unpitched note timing: %s", async (contents) => {
+  await expect(parseScore(scoreXml(contents), false)).rejects.toThrow("Invalid score timing");
+});
+
 it.each([
   "empty_xml",
   "missing_bounds",

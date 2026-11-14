@@ -5,7 +5,7 @@ import {
   type TeacherResponse,
   type Passage,
 } from "../../../shared/types.js";
-import { type Db, now } from "../../db/index.js";
+import { type Db, immediate, now } from "../../db/index.js";
 import type { CliProvider } from "../../providers/index.js";
 import { selectScoreCoverage } from "../piano/coverage.js";
 import { MediaStore } from "../piano/media-store.js";
@@ -33,7 +33,24 @@ export class TeacherService {
       ),
     );
   }
-  async ask(piece: Piece, passage: Passage, evidence?: unknown) {
+  async ask(
+    piece: Piece,
+    passage: Passage,
+    evidence?: unknown,
+    options: { takeId?: string } = {},
+  ) {
+    const revalidate = () => {
+      if (!this.db.prepare("SELECT 1 FROM pieces WHERE id=?").get(piece.id))
+        throw new Error("Piece not found");
+      if (
+        options.takeId !== undefined &&
+        !this.db
+          .prepare("SELECT 1 FROM takes WHERE id=? AND piece_id=?")
+          .get(options.takeId, piece.id)
+      )
+        throw new Error("Take not found");
+    };
+    revalidate();
     const context = await selectScoreCoverage(
       this.db,
       this.media,
@@ -41,6 +58,7 @@ export class TeacherService {
       piece,
       passage,
     );
+    revalidate();
     const candidates = this.providers.filter(
       (p) =>
         p.readiness.installed &&
@@ -71,16 +89,19 @@ export class TeacherService {
       evidence,
     );
     const id = randomUUID();
-    this.db
-      .prepare("INSERT INTO teacher_requests VALUES(?,?,?,?,?,?)")
-      .run(
-        id,
-        piece.id,
-        JSON.stringify(passage),
-        context.coverage,
-        JSON.stringify(result),
-        now(),
-      );
+    immediate(this.db, () => {
+      revalidate();
+      this.db
+        .prepare("INSERT INTO teacher_requests VALUES(?,?,?,?,?,?)")
+        .run(
+          id,
+          piece.id,
+          JSON.stringify(passage),
+          context.coverage,
+          JSON.stringify(result),
+          now(),
+        );
+    });
     return { id, ...result, score_coverage: context.coverage };
   }
   private ground(

@@ -24,6 +24,13 @@ export class TakeWorker {
       )
       .run();
   }
+  private exists(take: Take) {
+    return !!this.db
+      .prepare(
+        "SELECT 1 FROM takes t JOIN pieces p ON p.id=t.piece_id WHERE t.id=? AND p.id=?",
+      )
+      .get(take.id, take.piece_id);
+  }
   async tick() {
     if (this.busy) return;
     this.busy = true;
@@ -43,10 +50,11 @@ export class TakeWorker {
           return t;
         })
         .immediate();
-      if (!take) return;
+      if (!take || !this.exists(take)) return;
       const piece = this.db
         .prepare("SELECT * FROM pieces WHERE id=?")
-        .get(take.piece_id) as Piece;
+        .get(take.piece_id) as Piece | undefined;
+      if (!piece) return;
       const passage = JSON.parse(take.passage_json) as Passage;
       const score = await selectScoreCoverage(
         this.db,
@@ -55,6 +63,7 @@ export class TakeWorker {
         piece,
         passage,
       );
+      if (!this.exists(take)) return;
       const assetPath = async (assetId: string) => {
         const row = this.db
           .prepare(
@@ -66,42 +75,61 @@ export class TakeWorker {
       };
       const b =
         this.takes.baseline(take) ?? this.takes.crossFormatBaseline(take);
+      const path = await assetPath(take.asset_id);
+      if (!this.exists(take)) return;
+      const baselinePath = b
+        ? await assetPath(b.asset_id).catch(
+            () => "/nonexistent/cadence-baseline-missing",
+          )
+        : null;
+      if (!this.exists(take)) return;
       const { stdout } = await runProcess(
         this.cfg.python,
         [this.cfg.analyzer],
         {
           timeoutMs: 180000,
           input: JSON.stringify({
-            path: await assetPath(take.asset_id),
+            path,
             fileType: take.file_type,
             baselineFileType: b?.file_type,
-            baselinePath: b
-              ? await assetPath(b.asset_id).catch(
-                  () => "/nonexistent/cadence-baseline-missing",
-                )
-              : null,
+            baselinePath,
             scoreCoverage: score.coverage,
             scoreMeasures: score.measures,
           }),
         },
       );
+      if (!this.exists(take)) return;
       const analysis = analysisSchema.parse(JSON.parse(stdout));
       let mutations: Awaited<ReturnType<TeacherService["ask"]>>["mutations"] =
         [];
+      let teacherError: string | undefined;
       // Analyzer success is durable even if every optional teacher provider fails.
       try {
-        const response = await this.teacher.ask(piece, passage, {
-          ...analysis,
-          baseline: b ? JSON.parse(b.telemetry_json ?? "null") : null,
-        });
+        const response = await this.teacher.ask(
+          piece,
+          passage,
+          {
+            ...analysis,
+            baseline: b ? JSON.parse(b.telemetry_json ?? "null") : null,
+          },
+          { takeId: take.id },
+        );
         mutations = response.mutations;
-      } catch {}
-      this.takes.commit(take.id, analysis, score.coverage, mutations);
+      } catch (error) {
+        if (!this.exists(take)) return;
+        teacherError = error instanceof Error ? error.message : String(error);
+      }
+      if (!this.exists(take)) return;
+      this.takes.commit(
+        take.id, analysis, score.coverage, mutations,
+        teacherError === undefined ? [] : [`teacher_failed:${teacherError}`],
+        teacherError,
+      );
     } catch (e) {
-      if (take)
+      if (take && this.exists(take))
         this.db
           .prepare(
-            "UPDATE takes SET analysis_status='failed',error=?,applied_to_points=0,applied_reason='analysis_failed' WHERE id=? AND analysis_status!='succeeded'",
+            "UPDATE takes SET analysis_status='failed',error=?,applied_to_points=0,applied_reason='analysis_failed' WHERE id=? AND analysis_status!='succeeded' AND EXISTS (SELECT 1 FROM pieces WHERE pieces.id=takes.piece_id)",
           )
           .run(String(e), take.id);
     } finally {

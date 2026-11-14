@@ -185,14 +185,17 @@ export class TakeService {
     analysis: Analysis,
     coverage: Coverage,
     mutations: Mutation[],
+    notes: string[] = [],
+    teacherError?: string,
   ) {
     return immediate(this.db, () => {
       const take = this.get(takeId);
       if (!take) throw new Error("Take not found");
-      if (take.analysis_status === "succeeded") return;
       const piece = this.db
         .prepare("SELECT last_applied_take_number FROM pieces WHERE id=?")
-        .get(take.piece_id) as { last_applied_take_number: number };
+        .get(take.piece_id) as { last_applied_take_number: number } | undefined;
+      if (!piece) throw new Error("Piece not found");
+      if (take.analysis_status === "succeeded") return;
       const superseded =
         take.take_number <= piece.last_applied_take_number ||
         !!this.db
@@ -200,7 +203,7 @@ export class TakeService {
             "SELECT 1 FROM takes WHERE piece_id=? AND take_number>? AND analysis_status='succeeded' LIMIT 1",
           )
           .get(take.piece_id, take.take_number);
-      const conflicts: string[] = [];
+      const conflicts: string[] = [...notes];
       let changed = 0;
       if (!superseded) {
         const b = this.baseline(take),
@@ -298,9 +301,11 @@ export class TakeService {
             ? "superseded_by_watermark"
             : analysis.comparability !== "full"
               ? "comparability_blocked"
-              : changed
-                ? "applied"
-                : "no_eligible_mutations",
+              : teacherError !== undefined
+                ? "teacher_failed"
+                : changed
+                  ? "applied"
+                  : "no_eligible_mutations",
           JSON.stringify(conflicts),
           take.id,
         );

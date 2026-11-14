@@ -1,5 +1,10 @@
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { fixture, midi, passage, telemetry, analysis } from "./helpers.js";
+import { TakeWorker } from "../server/features/takes/worker.js";
+import { TeacherService } from "../server/features/teacher/service.js";
+import { CliProvider } from "../server/providers/index.js";
+import * as processModule from "../server/providers/process.js";
+import * as coverageModule from "../server/features/piano/coverage.js";
 import { openDb } from "../server/db/index.js";
 import { MediaStore } from "../server/features/piano/media-store.js";
 import { TakeService } from "../server/features/takes/service.js";
@@ -7,7 +12,7 @@ import {
   eligibleMutation,
   type Evidence,
 } from "../server/features/takes/policy.js";
-import { passageSchema, type Mutation } from "../shared/types.js";
+import { passageSchema, type Mutation, type TeacherResponse } from "../shared/types.js";
 import { buildApp } from "../server/app.js";
 import { config } from "../server/config.js";
 import { readdir } from "node:fs/promises";
@@ -61,6 +66,7 @@ it("bounds score page expansion and falls back for unsafe endpoints without hang
 
 const clean: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
+  vi.restoreAllMocks();
   for (const fn of clean.splice(0).reverse()) await fn();
 });
 
@@ -473,4 +479,176 @@ it("selects cross-format context only when no eligible same-format baseline exis
     passage,
   );
   expect(f.takes.baseline(next)?.id).toBe(a.id);
+});
+
+async function workerFixture(providers: CliProvider[] = []) {
+  const f = await fixture();
+  clean.push(f.close);
+  const piece = await f.piece();
+  const take = await f.takes.upload(piece.id, "midi", midi, passage);
+  const teacher = new TeacherService(f.db, f.media, f.previews, providers);
+  const worker = new TakeWorker(
+    f.db, config({ CADENCE_DATA_DIR: f.dir }), f.media, f.previews, f.takes, teacher,
+  );
+  const process = vi.spyOn(processModule, "runProcess").mockResolvedValue({
+    stdout: JSON.stringify(analysis), stderr: "",
+  });
+  const ask = vi.spyOn(teacher, "ask");
+  const commit = vi.spyOn(f.takes, "commit");
+  return { ...f, piece, take, teacher, worker, process, ask, commit };
+}
+
+const teacherResponse: TeacherResponse = {
+  summary: "Measured practice", observations: [], references: [],
+  mutations: [change("add", "timing", "Timing & Rhythm")],
+};
+function readyProvider() {
+  const provider = new CliProvider("codex", "unused");
+  provider.readiness = {
+    installed: true, configured: true, capable: true, lastRun: null,
+  };
+  return provider;
+}
+
+it.each(["take", "piece"] as const)(
+  "cancels deleted %s work at every worker boundary",
+  async (target) => {
+    for (const boundary of ["claim", "coverage", "media", "analysis", "teacher", "teacher_result", "coverage_error", "analysis_error", "teacher_error"] as const) {
+      const provider = readyProvider();
+      vi.spyOn(provider, "run").mockResolvedValue(teacherResponse);
+      const f = await workerFixture([provider]);
+      const remove = () => {
+        f.db.prepare(`DELETE FROM ${target === "take" ? "takes" : "pieces"} WHERE id=?`)
+          .run(target === "take" ? f.take.id : f.piece.id);
+      };
+      if (boundary === "claim") {
+        // Delete in the claim transaction, before tick receives its claimed row.
+        f.db.exec(`CREATE TRIGGER cancel_claim AFTER UPDATE OF analysis_status ON takes
+          WHEN NEW.analysis_status='running' BEGIN
+          DELETE FROM ${target === "take" ? "takes WHERE id=NEW.id" : "pieces WHERE id=NEW.piece_id"}; END`);
+      } else if (boundary.startsWith("coverage")) {
+        const select = coverageModule.selectScoreCoverage;
+        vi.spyOn(coverageModule, "selectScoreCoverage").mockImplementationOnce(async (...args) => {
+          const score = await select(...args);
+          remove();
+          if (boundary === "coverage_error") throw new Error("coverage interrupted");
+          return score;
+        });
+      } else if (boundary === "media") {
+        const path = f.media.path.bind(f.media);
+        vi.spyOn(f.media, "path").mockImplementationOnce(async (...args) => {
+          const result = await path(...args);
+          remove();
+          return result;
+        });
+      } else if (boundary.startsWith("analysis")) {
+        f.process.mockImplementationOnce(async () => {
+          remove();
+          if (boundary === "analysis_error") throw new Error("analyzer interrupted");
+          return { stdout: JSON.stringify(analysis), stderr: "" };
+        });
+      } else if (boundary === "teacher_result") {
+        f.ask.mockImplementationOnce(async () => {
+          remove();
+          return { ...teacherResponse, id: crypto.randomUUID(), references: [], score_coverage: "full_musicxml" };
+        });
+      } else {
+        // The real TeacherService must also cancel before writing its request.
+        vi.mocked(provider.run).mockImplementationOnce(async () => {
+          remove();
+          if (boundary === "teacher_error") throw new Error("provider interrupted");
+          return teacherResponse;
+        });
+      }
+      const failureWrites: string[] = [];
+      const prepare = f.db.prepare.bind(f.db);
+      vi.spyOn(f.db, "prepare").mockImplementation((sql) => {
+        if (sql.includes("analysis_status='failed'")) failureWrites.push(sql);
+        return prepare(sql);
+      });
+      await expect(f.worker.tick(), boundary).resolves.toBeUndefined();
+      expect(f.ask.mock.calls.length, boundary).toBe(boundary.startsWith("teacher") ? 1 : 0);
+      expect(f.commit, boundary).not.toHaveBeenCalled();
+      expect(failureWrites, boundary).toEqual([]);
+      if (["claim", "coverage", "coverage_error", "media"].includes(boundary))
+        expect(f.process, boundary).not.toHaveBeenCalled();
+      for (const table of ["takes", "improvement_points", "teacher_requests"])
+        expect(f.db.prepare(`SELECT COUNT(*) n FROM ${table}`).get(), boundary).toEqual({ n: 0 });
+      expect(f.db.pragma("foreign_key_check"), boundary).toEqual([]);
+      vi.restoreAllMocks();
+    }
+  },
+);
+
+it.each(["piece", "take"] as const)(
+  "TeacherService revalidates deleted %s after coverage and provider completion",
+  async (target) => {
+    for (const boundary of ["coverage", "provider"] as const) {
+      const provider = readyProvider();
+      const run = vi.spyOn(provider, "run").mockResolvedValue(teacherResponse);
+      const f = await workerFixture([provider]);
+      const remove = () => f.db
+        .prepare(`DELETE FROM ${target === "piece" ? "pieces" : "takes"} WHERE id=?`)
+        .run(target === "piece" ? f.piece.id : f.take.id);
+      if (boundary === "coverage") {
+        const select = coverageModule.selectScoreCoverage;
+        vi.spyOn(coverageModule, "selectScoreCoverage").mockImplementationOnce(async (...args) => {
+          const result = await select(...args);
+          remove();
+          return result;
+        });
+      } else {
+        run.mockImplementationOnce(async () => { remove(); return teacherResponse; });
+      }
+      await expect(f.teacher.ask(f.piece, passage, analysis, target === "take" ? { takeId: f.take.id } : undefined))
+        .rejects.toThrow(target === "piece" ? "Piece not found" : "Take not found");
+      expect(run.mock.calls.length).toBe(boundary === "coverage" ? 0 : 1);
+      expect(f.db.prepare("SELECT COUNT(*) n FROM teacher_requests").get()).toEqual({ n: 0 });
+      expect(f.db.pragma("foreign_key_check")).toEqual([]);
+      vi.restoreAllMocks();
+    }
+  },
+);
+
+it.each(["missing", "throwing"] as const)(
+  "persists analyzer success and teacher diagnostics with %s providers",
+  async (failure) => {
+    for (const reason of ["teacher_failed", "comparability_blocked", "superseded_by_watermark"] as const) {
+      const provider = readyProvider();
+      vi.spyOn(provider, "run").mockRejectedValue(new Error("provider offline"));
+      const f = await workerFixture(failure === "missing" ? [] : [provider]);
+      const result = reason === "comparability_blocked"
+        ? { ...analysis, comparability: "inconclusive" as const } : analysis;
+      f.process.mockResolvedValue({ stdout: JSON.stringify(result), stderr: "" });
+      if (reason === "superseded_by_watermark")
+        f.db.prepare("UPDATE pieces SET last_applied_take_number=? WHERE id=?")
+          .run(f.take.take_number, f.piece.id);
+      await expect(f.worker.tick()).resolves.toBeUndefined();
+      const diagnostic = `teacher_failed:${failure === "missing" ? "No configured teacher providers" : "provider offline"}`;
+      expect(f.db.prepare(`SELECT analysis_status,telemetry_json,analysis_json,score_coverage,
+        error,applied_reason,conflict_notes_json,applied_to_points FROM takes WHERE id=?`)
+        .get(f.take.id)).toEqual({
+          analysis_status: "succeeded", telemetry_json: JSON.stringify(telemetry),
+          analysis_json: JSON.stringify(result), score_coverage: "full_musicxml",
+          error: null, applied_reason: reason, conflict_notes_json: JSON.stringify([diagnostic]),
+          applied_to_points: 0,
+        });
+      expect(f.db.prepare("SELECT COUNT(*) n FROM improvement_points").get()).toEqual({ n: 0 });
+      expect(f.db.prepare("SELECT COUNT(*) n FROM teacher_requests").get()).toEqual({ n: 0 });
+      vi.restoreAllMocks();
+    }
+  },
+);
+
+it("preserves diagnostic notes alongside mutation conflict notes", async () => {
+  const f = await fixture();
+  clean.push(f.close);
+  const piece = await f.piece();
+  const take = await f.takes.upload(piece.id, "midi", midi, passage);
+  f.takes.commit(take.id, analysis, "full_musicxml", [
+    change("update", "timing", "Timing & Rhythm"),
+  ], ["diagnostic"]);
+  const row = f.db.prepare("SELECT conflict_notes_json FROM takes WHERE id=?")
+    .get(take.id) as { conflict_notes_json: string };
+  expect(JSON.parse(row.conflict_notes_json)).toEqual(["diagnostic", "evidence_blocked:timing:update"]);
 });

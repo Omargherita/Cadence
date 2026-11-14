@@ -5,7 +5,9 @@ import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:net";
-import { acquireRuntimeLock, RuntimeLockError } from "../server/runtime-lock.js";
+import * as runtimeLocks from "../server/runtime-lock.js";
+import { TakeWorker } from "../server/features/takes/worker.js";
+import { acquireRuntimeLock, RuntimeLockError, type RuntimeLock } from "../server/runtime-lock.js";
 import { buildApp } from "../server/app.js";
 import { config } from "../server/config.js";
 import { openDb } from "../server/db/index.js";
@@ -33,7 +35,17 @@ function launch(dir: string, mode = "app", port = 0) {
     import { config } from ${moduleUrl("../server/config.ts")};
     const [dir, mode, port] = process.argv.slice(1);
     try {
-      if (mode === 'lock') {
+      if (mode === 'fatal') {
+        const { app } = await buildApp({
+          cfg: config({ CADENCE_DATA_DIR: dir }), workers: false, probeProviders: false,
+          onLockLost() {
+            process.exitCode = 1;
+            void app.close().then(() => { process.disconnect(); });
+          },
+        });
+        await app.listen({ host: '127.0.0.1', port: 0 });
+        process.send({ kind: 'ready', port: app.server.address().port });
+      } else if (mode === 'lock') {
         const lock = await acquireRuntimeLock(dir);
         process.send({ kind: 'ready' });
         process.once('message', async () => { await lock.release(); process.disconnect(); });
@@ -220,4 +232,153 @@ it("releases ownership and internally opened DBs if initialization throws", asyn
   clean.push(() => system.app.close());
   await system.app.close();
   expect(system.db.open).toBe(false);
+});
+
+// Capture the real holder without replacing kernel locking with a mock.
+function captureLock() {
+  const acquire = runtimeLocks.acquireRuntimeLock;
+  let lock: RuntimeLock;
+  vi.spyOn(runtimeLocks, "acquireRuntimeLock").mockImplementation(async (...args) => {
+    lock = await acquire(...args);
+    return lock;
+  });
+  return () => lock;
+}
+function gate() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+it.each(["SIGTERM", "SIGINT", "SIGHUP"] as const)(
+  "keeps ownership through %s while app.close drains a worker",
+  async (signal) => {
+    const dir = await directory();
+    const holder = captureLock();
+    const started = gate(), drain = gate();
+    vi.spyOn(TakeWorker.prototype, "tick").mockImplementation(async () => {
+      started.resolve();
+      await drain.promise;
+    });
+    const system = await buildApp({ cfg: config({ CADENCE_DATA_DIR: dir }), probeProviders: false });
+    clean.push(async () => { drain.resolve(); await system.app.close(); });
+    await system.app.ready();
+    await started.promise;
+    let closed = false;
+    const closing = system.app.close().then(() => { closed = true; });
+    process.kill(holder().pid!, signal);
+    // A different process checks the kernel lock, bypassing the local registry.
+    const contender = launch(dir, "lock");
+    expect(await contender.message()).toMatchObject({ name: "RuntimeLockError" });
+    await contender.exited;
+    expect(closed).toBe(false);
+    expect(holder().held).toBe(true);
+    expect(system.db.open).toBe(true);
+    drain.resolve();
+    await closing;
+    expect(system.db.open).toBe(false);
+    expect(holder().held).toBe(false);
+    const next = await acquireRuntimeLock(dir);
+    await next.release();
+  },
+);
+
+it("reports unexpected holder death once and keeps explicit release quiet", async () => {
+  const dir = await directory();
+  const lost = vi.fn();
+  const lock = await acquireRuntimeLock(dir, { onLost: lost });
+  clean.push(() => lock.release());
+  expect(lock.held).toBe(true);
+  expect(lock.pid).toEqual(expect.any(Number));
+  process.kill(lock.pid!, "SIGKILL");
+  await vi.waitFor(() => expect(lost).toHaveBeenCalledTimes(1));
+  expect(lock.held).toBe(false);
+  await Promise.all([lock.release(), lock.release()]);
+  expect(lost).toHaveBeenCalledTimes(1);
+  const next = await acquireRuntimeLock(dir, { onLost: lost });
+  await next.release();
+  expect(next.held).toBe(false);
+  expect(lost).toHaveBeenCalledTimes(1);
+});
+
+it("fences HTTP, closes the owned DB, and stops worker mutations immediately on lock loss", async () => {
+  const dir = await directory();
+  const holder = captureLock();
+  const started = gate(), resume = gate(), lost = gate(), allowClose = gate();
+  const tick = vi.spyOn(TakeWorker.prototype, "tick").mockImplementation(async () => {
+    started.resolve();
+    await resume.promise;
+    system.db.prepare("INSERT INTO lock_loss_probe VALUES (1)").run();
+  });
+  const system = await buildApp({
+    cfg: config({ CADENCE_DATA_DIR: dir }), probeProviders: false,
+    onLockLost: lost.resolve,
+  });
+  system.db.exec("CREATE TABLE lock_loss_probe (value INTEGER)");
+  await system.app.ready();
+  const close = system.app.close.bind(system.app);
+  // Delay transport shutdown to exercise the request fence independently of
+  // Fastify's own refusal of requests once close() begins.
+  const closing = vi.spyOn(system.app as { close: () => Promise<void> }, "close").mockImplementation(() => allowClose.promise.then(() => close()));
+  clean.push(async () => { resume.resolve(); allowClose.resolve(); await close(); });
+  await started.promise;
+  process.kill(holder().pid!, "SIGKILL");
+  await lost.promise;
+  expect(system.db.open).toBe(false);
+  expect(() => system.db.prepare("SELECT 1")).toThrow();
+  expect(closing).toHaveBeenCalledTimes(1);
+  const response = await system.app.inject({ method: "GET", url: "/api/v2/tasks" });
+  expect(response.statusCode).toBe(503);
+  expect(response.json()).toEqual({ error: "Runtime lock lost" });
+  resume.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 1100));
+  expect(tick).toHaveBeenCalledTimes(1);
+  const observer = openDb(join(dir, "db/app.db"));
+  try {
+    expect(observer.prepare("SELECT * FROM lock_loss_probe").all()).toEqual([]);
+  } finally { observer.close(); }
+  allowClose.resolve();
+  await close();
+});
+
+it("rejects startup if ownership disappears while initialization is awaiting", async () => {
+  const dir = await directory();
+  const holder = captureLock();
+  const initializing = gate(), resume = gate(), lost = gate();
+  const init = MediaStore.prototype.init;
+  vi.spyOn(MediaStore.prototype, "init").mockImplementation(async function (this: MediaStore) {
+    await init.call(this);
+    initializing.resolve();
+    await resume.promise;
+  });
+  const building = buildApp({
+    cfg: config({ CADENCE_DATA_DIR: dir }), workers: false, probeProviders: false,
+    onLockLost: lost.resolve,
+  });
+  // Attach the rejection handler before killing the child.
+  const rejected = expect(building).rejects.toBeInstanceOf(RuntimeLockError);
+  clean.push(async () => { resume.resolve(); await rejected; });
+  await initializing.promise;
+  process.kill(holder().pid!, "SIGKILL");
+  await lost.promise;
+  resume.resolve();
+  await rejected;
+});
+
+it("exits a live server non-zero cleanly when its holder is killed", async () => {
+  const dir = await directory();
+  const owner = launch(dir, "fatal");
+  const ready = await owner.message();
+  expect(ready.kind).toBe("ready");
+  expect((await fetch(`http://127.0.0.1:${ready.port}/api/v2/health`)).status).toBe(200);
+  const children = (await readFile(`/proc/${owner.child.pid}/task/${owner.child.pid}/children`, "utf8"))
+    .trim().split(/\s+/).map(Number);
+  // The runtime holder is the only child in this worker-free server.
+  expect(children).toHaveLength(1);
+  process.kill(children[0]!, "SIGKILL");
+  await owner.exited;
+  expect(owner.child.exitCode).toBe(1);
+  expect(owner.child.signalCode).toBeNull();
+  const next = await acquireRuntimeLock(dir);
+  await next.release();
 });

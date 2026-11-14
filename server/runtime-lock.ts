@@ -14,11 +14,16 @@ export class RuntimeLockError extends Error {
 
 export interface RuntimeLock {
   readonly dataDir: string;
+  readonly held: boolean;
+  readonly pid: number | undefined;
   release(): Promise<void>;
 }
 
 /** Linux kernel ownership; never unlink the lock file (including on release). */
-export async function acquireRuntimeLock(dataDir: string): Promise<RuntimeLock> {
+export async function acquireRuntimeLock(
+  dataDir: string,
+  options?: { onLost?: () => void },
+): Promise<RuntimeLock> {
   mkdirSync(dataDir, { recursive: true });
   const canonical = realpathSync(dataDir);
   if (active.has(canonical))
@@ -30,15 +35,20 @@ export async function acquireRuntimeLock(dataDir: string): Promise<RuntimeLock> 
     // shell behind; EOF on stdin also releases ownership after parent SIGKILL.
     const holder = spawn("/usr/bin/flock", [
       "-n", "--no-fork", join(canonical, ".runtime.lock"),
-      "/bin/sh", "-c", `printf '${readyMarker}'; exec /bin/cat >/dev/null`,
+      "/bin/sh", "-c", `trap '' TERM INT HUP; printf '${readyMarker}'; exec /bin/cat >/dev/null`,
     ], { stdio: ["pipe", "pipe", "pipe"] });
     started = true;
     let failure: Error | undefined;
+    let acquired = false;
+    let held = false;
+    let releasing: Promise<void> | undefined;
     const exited = new Promise<void>((resolve) => {
       holder.once("error", (error) => { failure = error; });
       holder.once("close", () => {
+        held = false;
         active.delete(canonical);
         resolve();
+        if (acquired && !releasing) options?.onLost?.();
       });
     });
     // The pipe can close between release() and end() if the holder died.
@@ -56,9 +66,12 @@ export async function acquireRuntimeLock(dataDir: string): Promise<RuntimeLock> 
         failure ? { cause: failure } : undefined,
       )));
     });
-    let releasing: Promise<void> | undefined;
+    acquired = true;
+    held = true;
     return {
       dataDir: canonical,
+      get held() { return held; },
+      get pid() { return holder.pid; },
       release() {
         return releasing ??= (async () => {
           holder.stdin.end();

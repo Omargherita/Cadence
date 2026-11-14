@@ -1,7 +1,7 @@
 import { isIP } from "node:net";
 import { classifyHttpError, HttpError } from "./errors.js";
 import { randomUUID } from "node:crypto";
-import Fastify, { type FastifyRequest } from "fastify";
+import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
 import multipart from "@fastify/multipart";
 import fastifyStatic from "@fastify/static";
 import { existsSync } from "node:fs";
@@ -12,7 +12,7 @@ import { DateTime } from "luxon";
 import { passageSchema, categories } from "../shared/types.js";
 import { config, type Config } from "./config.js";
 import { openDb, type Db } from "./db/index.js";
-import { acquireRuntimeLock } from "./runtime-lock.js";
+import { acquireRuntimeLock, RuntimeLockError } from "./runtime-lock.js";
 import { createProviders } from "./providers/index.js";
 import { taskInput, saveTask, type Task } from "./features/tasks/service.js";
 import {
@@ -41,32 +41,59 @@ export async function buildApp(
     workers?: boolean;
     probeProviders?: boolean;
     probeIntervalMs?: number;
+    onLockLost?: () => void;
   } = {},
 ) {
   const cfg = options.cfg ?? config();
-  const lock = options.runtimeLock === false
-    ? undefined
-    : await acquireRuntimeLock(cfg.dataDir);
   let ownedDb: Db | undefined;
+  let initializedApp: FastifyInstance | undefined;
+  let lockLost = false;
+  let shuttingDown = false;
   const timers: NodeJS.Timeout[] = [];
   const inFlight = new Set<Promise<unknown>>();
-  const cleanup = async () => {
-    timers.forEach(clearInterval);
-    await Promise.allSettled([...inFlight]);
-    try {
-      if (ownedDb?.open) ownedDb.close();
-    } finally {
-      await lock?.release();
-    }
+  const lock = options.runtimeLock === false
+    ? undefined
+    : await acquireRuntimeLock(cfg.dataDir, {
+      onLost() {
+        lockLost = true;
+        timers.forEach(clearInterval);
+        try {
+          if (ownedDb?.open) ownedDb.close();
+        } finally {
+          try {
+            options.onLockLost?.();
+          } finally {
+            if (initializedApp) void initializedApp.close().catch(() => {});
+          }
+        }
+      },
+    });
+  let cleanupPromise: Promise<void> | undefined;
+  const cleanup = () => {
+    shuttingDown = true;
+    return cleanupPromise ??= (async () => {
+      timers.forEach(clearInterval);
+      await Promise.allSettled([...inFlight]);
+      try {
+        if (ownedDb?.open) ownedDb.close();
+      } finally {
+        await lock?.release();
+      }
+    })();
   };
   try {
     const dbPath = join(cfg.dataDir, "db/app.db");
     if (!options.db && !existsSync(dbPath))
       await assertMediaRecoverySafe(cfg.dataDir);
+    if (lockLost) throw new RuntimeLockError("Runtime lock lost during startup");
     const db = options.db ?? (ownedDb = openDb(dbPath));
     const app = Fastify({ logger: true, bodyLimit: 30_000_000 });
+    initializedApp = app;
+    app.addHook("onClose", cleanup);
     // Runs before parsing, multipart consumption, static dispatch, or any handler.
     app.addHook("onRequest", async (request, reply) => {
+      if (lockLost || (lock && !lock.held))
+        return reply.code(503).send({ error: "Runtime lock lost" });
       const host = parseHost(request.headers.host);
       const address = app.server.address();
       const listeningPort = address && typeof address === "object"
@@ -425,12 +452,13 @@ export async function buildApp(
       reportBusy = false,
       probeBusy = false;
     const track = (fn: () => Promise<unknown>) => {
+      if (lockLost || shuttingDown || (lock && !lock.held)) return;
       const promise = fn()
         .catch((e) => app.log.error(e))
         .finally(() => inFlight.delete(promise));
       inFlight.add(promise);
     };
-    if (options.workers !== false) {
+    if (options.workers !== false && !lockLost && !shuttingDown) {
       reports.schedule();
       if (options.probeProviders !== false)
         timers.push(
@@ -478,7 +506,7 @@ export async function buildApp(
         }, 5000),
       );
     }
-    app.addHook("onClose", cleanup);
+    if (lockLost) throw new RuntimeLockError("Runtime lock lost during startup");
     return {
       app,
       db,
@@ -493,6 +521,7 @@ export async function buildApp(
     };
   } catch (error) {
     await cleanup();
+    if (lockLost) throw new RuntimeLockError("Runtime lock lost during startup", { cause: error });
     throw error;
   }
 }

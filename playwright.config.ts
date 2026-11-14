@@ -11,10 +11,13 @@ export default defineConfig({
     trace: "retain-on-failure",
   },
   webServer: {
-    command: "npx tsx tests/e2e/server.ts",
+    command:
+      process.env.CADENCE_E2E_CLIENT_BUILT === "1"
+        ? "npx tsx tests/e2e/server.ts"
+        : "npm run build -w client && npx tsx tests/e2e/server.ts",
     url: "http://127.0.0.1:15976/api/v2/health",
     reuseExistingServer: false,
-    timeout: 30000,
+    timeout: 60000,
   },
   reporter: "list",
 });

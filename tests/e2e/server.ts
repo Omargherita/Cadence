@@ -1,4 +1,5 @@
 import { mkdtemp, rm, readFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildApp } from "../../server/app.js";
@@ -6,8 +7,14 @@ import { config } from "../../server/config.js";
 import { runProcess } from "../../server/providers/process.js";
 import { xml, pdf, analysis } from "../helpers.js";
 const dir = await mkdtemp(join(tmpdir(), "cadence-browser-"));
+const cfg = { ...config({ CADENCE_DATA_DIR: dir }), port: 15976 };
+const clientEntry = join(cfg.clientDir, "index.html");
+if (!existsSync(clientEntry))
+  throw new Error(
+    `Built client entrypoint missing: ${clientEntry}. Run npm run build -w client before starting the E2E server.`,
+  );
 const system = await buildApp({
-  cfg: { ...config({ CADENCE_DATA_DIR: dir }), port: 15976 },
+  cfg,
   workers: false,
   probeProviders: false,
 });

@@ -7,12 +7,14 @@ Requires Node 26+, Python with `analyzer/requirements.txt`, Poppler (`pdfinfo`, 
 ```bash
 npm ci
 npm run typecheck
-npm run build                 # server + client/dist
+npm run build                 # clean dist/ and client/dist/, then build server + client
 npm test
 npx playwright install chromium
-npm run test:e2e
+npm run test:e2e              # build client first, then run browser checks
 CADENCE_DATA_DIR=/tmp/cadence-v2-stage CADENCE_PYTHON_BIN=/home/omar/.local/share/cadence/v2/analyzer-venv/bin/python CADENCE_PORT=15007 npm start
 ```
+
+Direct `npx playwright test` also builds the client before starting its server; `npm run test:e2e` skips that second build with `CADENCE_E2E_CLIENT_BUILT=1`.
 
 `CADENCE_DATA_DIR` defaults to `~/.local/share/cadence/v2`; `CADENCE_PYTHON_BIN` defaults to its `analyzer-venv/bin/python`. Environment paths must be absolute. See `.env.example`. For frontend development, run `npm run dev` and `npm run dev -w client` separately; Vite proxies API requests to port 5006.
 

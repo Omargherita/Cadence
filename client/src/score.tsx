@@ -2,12 +2,28 @@ import { useEffect, useRef, useState } from "react";
 import { api, write, type Piece } from "./api";
 import { ErrorMessage } from "./ui";
 export function ScoreViewer({ piece }: { piece: Piece }) {
+  // A new piece gets fresh state before any render or effect can use the old page.
+  return <PieceScoreViewer key={piece.id} piece={piece} />;
+}
+
+function PieceScoreViewer({ piece }: { piece: Piece }) {
   const host = useRef<HTMLDivElement>(null),
     canvas = useRef<HTMLCanvasElement>(null),
     [page, setPage] = useState(1),
     [error, setError] = useState(""),
     [busy, setBusy] = useState(false),
     [pages, setPages] = useState<number[]>([]);
+  const safePage = Math.min(Math.max(1, page), Math.max(1, piece.page_count));
+  const renderKey = JSON.stringify([
+    piece.sheet_asset_id,
+    piece.file_type,
+    safePage,
+  ]);
+  const current = useRef({ key: renderKey });
+  if (current.current.key !== renderKey) current.current = { key: renderKey };
+  const generation = current.current;
+  const mounted = useRef(true);
+
   useEffect(() => {
     let live = true;
     const load = () =>
@@ -15,7 +31,7 @@ export function ScoreViewer({ piece }: { piece: Piece }) {
         `pieces/${piece.id}/previews`,
       )
         .then((rows) => {
-          if (live)
+          if (live && current.current === generation)
             setPages(
               rows.filter((r) => r.state === "ready").map((r) => r.page_number),
             );
@@ -27,79 +43,112 @@ export function ScoreViewer({ piece }: { piece: Piece }) {
       live = false;
       clearInterval(t);
     };
-  }, [piece.id]);
+  }, [piece.id, generation]);
   useEffect(() => {
     let disposed = false,
       destroy: (() => void) | undefined;
-    setError("");
-    setBusy(true);
+    const targetHost = host.current,
+      targetCanvas = canvas.current;
+    const active = () => !disposed && current.current === generation;
+    const clear = () => {
+      targetHost?.replaceChildren();
+      if (targetCanvas) targetCanvas.width = 0;
+    };
+    clear();
+    if (active()) {
+      setError("");
+      setBusy(true);
+    }
     (async () => {
       if (piece.file_type === "musicxml" || piece.file_type === "mxl") {
         const { OpenSheetMusicDisplay, MXLHelper } =
           await import("opensheetmusicdisplay");
-        if (disposed || !host.current) return;
-        const osmd = new OpenSheetMusicDisplay(host.current, {
+        if (!active() || !targetHost) return;
+        const osmd = new OpenSheetMusicDisplay(targetHost, {
           autoResize: true,
           drawTitle: true,
           backend: "svg",
         });
-        destroy = () => osmd.clear();
-        const response = await fetch(`/api/v2/media/${piece.sheet_asset_id}`);
+        const controller = new AbortController();
+        destroy = () => {
+          controller.abort();
+          osmd.clear();
+        };
+        const response = await fetch(`/api/v2/media/${piece.sheet_asset_id}`, {
+          signal: controller.signal,
+        });
+        if (!active()) return;
         if (!response.ok) throw new Error("Score unavailable");
         const data = await response.arrayBuffer();
+        if (!active()) return;
         const text =
           piece.file_type === "mxl"
             ? await MXLHelper.MXLtoXMLstring(new Blob([data]))
             : new TextDecoder().decode(data);
-        const document = new DOMParser().parseFromString(
-          text,
-          "application/xml",
-        );
+        if (!active()) return;
+        const document = new DOMParser().parseFromString(text, "application/xml");
         if (document.querySelector("parsererror"))
           throw new Error("Invalid MusicXML");
-        if (disposed) return;
+        if (!active()) return;
         await osmd.load(document);
-        if (!disposed) osmd.render();
+        if (active()) osmd.render();
       } else if (piece.file_type === "pdf") {
         const pdfjs = await import("pdfjs-dist");
+        if (!active()) return;
         const worker = (await import("pdfjs-dist/build/pdf.worker.min.mjs?url"))
           .default;
+        if (!active()) return;
         pdfjs.GlobalWorkerOptions.workerSrc = worker;
         const loading = pdfjs.getDocument({
           url: `/api/v2/media/${piece.sheet_asset_id}`,
           disableAutoFetch: true,
           disableStream: true,
         });
+        let renderTask:
+          | ReturnType<import("pdfjs-dist").PDFPageProxy["render"]>
+          | undefined;
         destroy = () => {
-          void loading.destroy();
+          renderTask?.cancel();
+          void loading.destroy().catch(() => {});
         };
         const pdf = await loading.promise;
-        if (disposed) return;
-        const p = await pdf.getPage(page),
-          viewport = p.getViewport({ scale: 1.25 });
-        if (disposed || !canvas.current) return;
-        const c = canvas.current;
-        c.width = viewport.width;
-        c.height = viewport.height;
-        await p.render({ canvas: c, viewport }).promise;
+        if (!active()) return;
+        const p = await pdf.getPage(Math.min(safePage, pdf.numPages));
+        if (!active() || !targetCanvas) return;
+        const viewport = p.getViewport({ scale: 1.25 });
+        targetCanvas.width = viewport.width;
+        targetCanvas.height = viewport.height;
+        if (!active()) return;
+        renderTask = p.render({ canvas: targetCanvas, viewport });
+        await renderTask.promise;
       }
     })()
       .catch((e) => {
-        if (!disposed) setError(`Score could not be displayed: ${e.message}`);
+        if (active()) setError(`Score could not be displayed: ${e.message}`);
       })
       .finally(() => {
-        if (!disposed) setBusy(false);
+        if (active()) setBusy(false);
       });
     return () => {
       disposed = true;
+      clear();
       destroy?.();
+      clear();
     };
-  }, [piece.id, piece.sheet_asset_id, piece.file_type, page]);
+  }, [piece.id, piece.sheet_asset_id, piece.file_type, safePage, generation]);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
   async function requestPage() {
+    const requested = generation;
     try {
-      await write(`pieces/${piece.id}/previews`, { pages: [page] });
+      await write(`pieces/${piece.id}/previews`, { pages: [safePage] });
     } catch (e) {
-      setError((e as Error).message);
+      if (mounted.current && current.current === requested)
+        setError((e as Error).message);
     }
   }
   return (
@@ -111,7 +160,7 @@ export function ScoreViewer({ piece }: { piece: Piece }) {
             Page
             <select
               aria-label="Score page"
-              value={page}
+              value={safePage}
               onChange={(e) => setPage(Number(e.target.value))}
             >
               {Array.from({ length: piece.page_count }, (_, i) => (
@@ -130,11 +179,11 @@ export function ScoreViewer({ piece }: { piece: Piece }) {
       {piece.file_type === "pdf" && (
         <div className="inline">
           <span>
-            {pages.includes(page)
-              ? `Page ${page} preview ready`
-              : `Page ${page} preview not generated`}
+            {pages.includes(safePage)
+              ? `Page ${safePage} preview ready`
+              : `Page ${safePage} preview not generated`}
           </span>
-          {!pages.includes(page) && (
+          {!pages.includes(safePage) && (
             <button onClick={requestPage}>Load page preview</button>
           )}
         </div>
@@ -144,13 +193,18 @@ export function ScoreViewer({ piece }: { piece: Piece }) {
       <div className="score-surface">
         {piece.file_type === "image" ? (
           <img
+            key={renderKey}
             alt={`Sheet music for ${piece.title}`}
             src={`/api/v2/media/${piece.sheet_asset_id}`}
           />
         ) : piece.file_type === "pdf" ? (
-          <canvas ref={canvas} aria-label={`Score page ${page}`} />
+          <canvas
+            key={renderKey}
+            ref={canvas}
+            aria-label={`Score page ${safePage}`}
+          />
         ) : (
-          <div ref={host} />
+          <div key={renderKey} ref={host} />
         )}
       </div>
     </section>

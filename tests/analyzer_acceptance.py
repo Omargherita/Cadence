@@ -75,3 +75,79 @@ for kind,threshold in [('midi',0.72),('mp3',0.70)]:
         assert result['comparability']==expected,(kind,similarity,ratio,result)
 a.midi_features,a.mp3_features,a.dtw_similarity=original_midi,original_mp3,original_dtw
 print('Exact MIDI/MP3 DTW and duration-ratio boundaries passed')
+
+# Chord onset jitter must preserve both score accuracy and baseline chroma frames.
+chords=[(60,64,67),(62,65,69),(59,63,67),(60,65,69)]*2
+chord_score=[]
+for measure_index in range(4):
+    score_notes=[]
+    for beat_index in range(2):
+        pitches=chords[measure_index*2+beat_index]
+        # Tiny score onset differences and shuffled part order describe one chord.
+        for index,pitch in enumerate(reversed(pitches)):
+            score_notes.append(dict(onsetBeat=beat_index*2+index*0.000001,midi=pitch))
+    chord_score.append(dict(measureNumber=measure_index+1,parts=[dict(notes=score_notes[::2]),dict(notes=score_notes[1::2])]))
+
+def make_chords(path,spacing=0,order='reverse',error=None):
+    midi=mido.MidiFile(type=1,ticks_per_beat=480)
+    track=mido.MidiTrack();midi.tracks.append(track)
+    previous_tick=0
+    for chord_index,chord in enumerate(chords):
+        pitches=list(chord)
+        if error=='wrong': pitches[1]-=1
+        elif error=='missing': pitches.pop(1)
+        elif error=='extra': pitches.append(chord[0]+1)
+        if order=='reverse': pitches.reverse()
+        elif order=='shuffle': pitches=pitches[1:]+pitches[:1]
+        for note_index,pitch in enumerate(pitches):
+            tick=chord_index*960+note_index*spacing
+            track.append(mido.Message('note_on',note=pitch,velocity=80,time=tick-previous_tick))
+            previous_tick=tick
+    track.append(mido.MetaMessage('end_of_track',time=len(chords)*960-previous_tick))
+    midi.save(path)
+
+with tempfile.TemporaryDirectory(prefix='cadence-chord-acceptance-') as d:
+    d=Path(d);baseline=d/'block.mid';take=d/'take.mid'
+    make_chords(baseline,order='ascending')
+    _,block_features,_=a.midi_features(baseline)
+    assert len(block_features)==len(chords)
+    request=dict(path=str(take),fileType='midi',baselinePath=str(baseline),scoreCoverage='full_musicxml',scoreMeasures=chord_score)
+    # 10.4–25 ms total spread, with reversed and shuffled arrival order.
+    for spacing in [5,12]:
+        for order in ['reverse','shuffle']:
+            make_chords(take,spacing=spacing,order=order)
+            result=a.analyze(request)
+            assert result['telemetry']['pitchMatchRate']==1.0,result
+            assert result['alignment']['similarity']==1.0 and result['comparability']=='full',result
+            _,jitter_features,_=a.midi_features(take)
+            assert np.array_equal(jitter_features,block_features)
+    for error in ['wrong','missing','extra']:
+        make_chords(take,spacing=12,error=error)
+        result=a.analyze(request)
+        assert result['telemetry']['pitchMatchRate']<1.0,(error,result)
+    # 80 ms between keys remains a chronological arpeggio, even in ascending order.
+    for order in ['reverse','ascending']:
+        make_chords(take,spacing=77,order=order)
+        result=a.analyze(request)
+        _,rolled_features,_=a.midi_features(take)
+        assert len(rolled_features)==3*len(chords)
+        assert result['alignment']['similarity']<1.0,result
+        if order=='reverse': assert result['telemetry']['pitchMatchRate']<1.0,result
+    # Adjacent 25 ms gaps must not chain into a single 50 ms chord.
+    make_chords(take,spacing=24)
+    _,features,_=a.midi_features(take)
+    assert len(features)==2*len(chords)
+    assert a.analyze(request)['telemetry']['pitchMatchRate']<1.0
+print('Micro-timed chords match score and baseline; wrong, extra, missing and rolled notes remain penalized')
+
+# Both tolerances are inclusive, independent, and anchored to the first onset.
+origin=(0,0,67,80)
+assert len(list(a.chord_clusters([origin,(0.035,0.20,60,80)])))==1
+for outside in [(0.035001,0.1,60,80),(0.01,0.200001,60,80)]:
+    assert len(list(a.chord_clusters([origin,outside])))==2
+chain=[origin,(0.025,0.15,64,80),(0.030,0.30,60,80)]
+assert [len(c) for c in a.chord_clusters(chain)]==[2,1]
+assert list(a.chord_clusters(reversed(chain)))==list(a.chord_clusters(chain))
+single_chord=[dict(measureNumber=1,parts=[dict(notes=[dict(onsetBeat=0,midi=p) for p in [60,64,67]])])]
+assert a.pitch_match([(0,i,p,80) for i,p in enumerate([67,64,60])],single_chord)<1.0
+print('Chord time/beat boundaries, non-chaining and synthetic sequential notes passed')

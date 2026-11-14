@@ -3,7 +3,6 @@
 import json
 import math
 import sys
-from collections import defaultdict
 from pathlib import Path
 import numpy as np
 import mido
@@ -11,6 +10,21 @@ from scipy.spatial.distance import cdist
 
 
 MAX_PITCH_MATCH_WORK = 2_000_000
+CHORD_TIME_TOLERANCE_SEC = 0.035
+CHORD_BEAT_TOLERANCE = 0.20
+
+
+def chord_clusters(notes):
+    """Group tight onsets against the cluster start, never the previous note."""
+    cluster = []
+    for note in sorted(notes, key=lambda n: (n[1], n[0], n[2])):
+        if cluster and (abs(note[0] - cluster[0][0]) > CHORD_TIME_TOLERANCE_SEC
+                        or abs(note[1] - cluster[0][1]) > CHORD_BEAT_TOLERANCE):
+            yield cluster
+            cluster = []
+        cluster.append(note)
+    if cluster:
+        yield cluster
 
 
 def midi_features(path):
@@ -40,14 +54,11 @@ def midi_features(path):
     low = [n[3] for n in notes if n[2] < 60]
     high = [n[3] for n in notes if n[2] >= 60]
     # Chord-aware chroma vectors ordered by onset; independent of expressive velocity.
-    groups = defaultdict(list)
-    for n in notes:
-        groups[n[1]].append(n[2])
     features = []
-    for beat, pitches in sorted(groups.items()):
+    for cluster in chord_clusters(notes):
         vector = np.zeros(12)
-        for pitch in pitches:
-            vector[pitch % 12] += 1
+        for note in cluster:
+            vector[note[2] % 12] += 1
         features.append(vector / max(np.linalg.norm(vector), 1))
     return dict(duration=seconds, noteCount=len(notes), beatCount=int(beats),
                 velocityRange=float(np.max(velocities)-np.min(velocities)),
@@ -131,9 +142,9 @@ def pitch_match(notes, measures):
         for part in measure.get('parts',[]):
             for note in part.get('notes',[]):
                 if not note.get('isRest') and note.get('midi') is not None:
-                    expected.append((measure.get('measureNumber',0),note['onsetBeat'],note['midi']))
+                    expected.append((measure.get('measureNumber',0),round(note['onsetBeat'],4),note['midi']))
     target=[n[2] for n in sorted(expected)]
-    actual=[n[2] for n in sorted(notes,key=lambda n:(n[1],n[2]))]
+    actual=[pitch for cluster in chord_clusters(notes) for pitch in sorted(n[2] for n in cluster)]
     if not target or not actual:
         return None
     if len(target)>12000 or len(actual)>12000 or len(target)*len(actual)>MAX_PITCH_MATCH_WORK:

@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createServer } from "node:net";
+import { createConnection, createServer } from "node:net";
 import * as runtimeLocks from "../server/runtime-lock.js";
 import { TakeWorker } from "../server/features/takes/worker.js";
 import { acquireRuntimeLock, RuntimeLockError, type RuntimeLock } from "../server/runtime-lock.js";
@@ -14,7 +14,7 @@ import { openDb } from "../server/db/index.js";
 import { MediaStore } from "../server/features/piano/media-store.js";
 import { PreviewService } from "../server/features/piano/previews.js";
 import { runProcess } from "../server/providers/process.js";
-import { fixture, midi, passage, pdf } from "./helpers.js";
+import { fixture, midi, passage, pdf, analysis } from "./helpers.js";
 
 const clean: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
@@ -488,4 +488,98 @@ it("rejects an already aborted process signal before spawning", async () => {
   const reason = new RuntimeLockError("lost before spawn");
   controller.abort(reason);
   await expect(runProcess("/nonexistent/cadence-must-not-spawn", [], { signal: controller.signal })).rejects.toBe(reason);
+});
+
+
+it.each([
+  ['valid JSON', JSON.stringify({ title: "Must stay fenced" })],
+  ['malformed JSON', '{"title":'],
+])("rejects an admitted HTTP request with %s completed after lock loss on an injected DB", async (_label, body) => {
+  const dir = await directory();
+  const db = openDb(join(dir, "db/app.db"));
+  clean.push(async () => { if (db.open) db.close(); });
+  const holder = captureLock();
+  const admitted = gate(), lost = gate(), allowClose = gate();
+  const system = await buildApp({
+    cfg: config({ CADENCE_DATA_DIR: dir }), db, workers: false, probeProviders: false,
+    onLockLost: lost.resolve,
+  });
+  // preParsing follows onRequest: admission is proven before killing the holder.
+  system.app.addHook("preParsing", async (_request, _reply, payload) => {
+    admitted.resolve();
+    return payload;
+  });
+  const close = system.app.close.bind(system.app);
+  vi.spyOn(system.app as { close: () => Promise<void> }, "close")
+    .mockImplementation(() => allowClose.promise.then(() => close()));
+  clean.push(async () => { allowClose.resolve(); await close(); });
+  await system.app.listen({ host: "127.0.0.1", port: 0 });
+  const port = (system.app.server.address() as { port: number }).port;
+  const socket = createConnection({ host: "127.0.0.1", port });
+  clean.push(async () => { socket.destroy(); });
+  socket.setTimeout(5000, () => socket.destroy(new Error("HTTP response timed out")));
+  let response = "";
+  socket.setEncoding("utf8");
+  socket.on("data", (chunk) => { response += chunk; });
+  const finished = once(socket, "end");
+  await once(socket, "connect");
+  socket.write([
+    "POST /api/v2/tasks HTTP/1.1",
+    `Host: 127.0.0.1:${port}`,
+    "Content-Type: application/json",
+    "X-Cadence-Client-Version: 2",
+    `Content-Length: ${Buffer.byteLength(body)}`,
+    "Connection: close", "", "",
+  ].join("\r\n") + body.slice(0, 1));
+  await admitted.promise;
+  const changes = db.prepare("SELECT total_changes() count").get();
+  process.kill(holder().pid!, "SIGKILL");
+  await lost.promise;
+  expect(db.open).toBe(true);
+  socket.write(body.slice(1));
+  await finished;
+  expect(response).toMatch(/^HTTP\/1\.1 503 /);
+  expect(JSON.parse(response.split("\r\n\r\n")[1]!)).toEqual({ error: "Runtime lock lost" });
+  expect(db.prepare("SELECT * FROM tasks").all()).toEqual([]);
+  expect(db.prepare("SELECT * FROM task_events").all()).toEqual([]);
+  expect(db.prepare("SELECT total_changes() count").get()).toEqual(changes);
+});
+
+it("fences direct service DB mutations after lock loss with an injected DB", async () => {
+  const f = await fixture();
+  clean.push(f.close);
+  const holder = captureLock(), lost = gate();
+  const system = await buildApp({
+    cfg: config({ CADENCE_DATA_DIR: f.dir }), db: f.db, workers: false, probeProviders: false,
+    onLockLost: lost.resolve,
+  });
+  clean.push(() => system.app.close());
+  const piece = await system.piano.create("Study", { filename: "score.pdf", data: pdf(1) });
+  const take = await system.takes.upload(piece.id, "midi", midi, passage);
+  const report = system.reports.enqueue("2026-01-03", "manual")!;
+  f.db.prepare("UPDATE weekly_reports SET status='succeeded' WHERE id=?").run(report);
+  const changes = f.db.prepare("SELECT total_changes() count").get();
+  const snapshot = () => Object.fromEntries([
+    "pieces", "takes", "media_assets", "improvement_points", "weekly_reports",
+    "piece_preview_jobs", "week_baselines",
+  ].map((table) => [table, f.db.prepare(`SELECT * FROM ${table}`).all()]));
+  const before = snapshot();
+  process.kill(holder().pid!, "SIGKILL");
+  await lost.promise;
+  expect(f.db.open).toBe(true);
+  const calls = [
+    () => system.takes.upload(piece.id, "midi", midi, passage),
+    () => system.takes.commit(take.id, analysis, "unavailable_for_passage", []),
+    () => system.takes.delete(take.id),
+    () => system.reports.schedule(),
+    () => system.reports.enqueue("2026-01-10", "manual"),
+    () => system.reports.claim(),
+    () => system.reports.read(report),
+    () => system.previews.enqueue(piece, [1]),
+  ];
+  for (const call of calls) {
+    await expect(Promise.resolve().then(call)).rejects.toBeInstanceOf(RuntimeLockError);
+    expect(f.db.prepare("SELECT total_changes() count").get()).toEqual(changes);
+    expect(snapshot()).toEqual(before);
+  }
 });

@@ -32,6 +32,7 @@ export class ReportService {
   }
 
   schedule(instant: DateTime = DateTime.utc()) {
+    assertSignalOwned(this.signal);
     const current = weekAt(instant, this.tz);
     freezeBaseline(this.db, current.weekStart, this.tz, instant);
     // Reconstruct missed weeks from the immutable event ledger after downtime.
@@ -55,6 +56,7 @@ export class ReportService {
     }
   }
   enqueue(week: string, trigger: "scheduled" | "manual") {
+    assertSignalOwned(this.signal);
     weekBounds(week, this.tz);
     return immediate(this.db, () => {
       if (
@@ -84,6 +86,7 @@ export class ReportService {
       .run(at, at);
   }
   claim(): Report | undefined {
+    assertSignalOwned(this.signal);
     return immediate(this.db, () => {
       const at = now();
       this.recoverExpiredLeases(at);
@@ -237,6 +240,7 @@ export class ReportService {
       .all();
   }
   read(id: string) {
+    assertSignalOwned(this.signal);
     return this.db
       .prepare(
         "UPDATE weekly_reports SET read_at=? WHERE id=? AND status='succeeded'",

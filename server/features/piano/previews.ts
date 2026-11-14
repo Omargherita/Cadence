@@ -82,6 +82,7 @@ export class PreviewService {
     );
   }
   enqueue(piece: Piece, pages: number[], initial = false) {
+    assertSignalOwned(this.signal);
     return immediate(this.db, () => {
       if (!this.pieceExists(piece.id)) return undefined;
       return this.enqueueExisting(piece, pages, initial);

@@ -12,7 +12,7 @@ import { DateTime } from "luxon";
 import { passageSchema, categories } from "../shared/types.js";
 import { config, type Config } from "./config.js";
 import { openDb, type Db } from "./db/index.js";
-import { acquireRuntimeLock, RuntimeLockError } from "./runtime-lock.js";
+import { acquireRuntimeLock, assertSignalOwned, RuntimeLockError } from "./runtime-lock.js";
 import { createProviders } from "./providers/index.js";
 import { taskInput, saveTask, type Task } from "./features/tasks/service.js";
 import {
@@ -89,6 +89,11 @@ export async function buildApp(
       await assertMediaRecoverySafe(cfg.dataDir, undefined, lock?.signal);
     if (lockLost) throw new RuntimeLockError("Runtime lock lost during startup");
     const db = options.db ?? (ownedDb = openDb(dbPath));
+    const assertOwned = () => {
+      assertSignalOwned(lock?.signal);
+      if (lockLost || (lock && !lock.held))
+        throw new RuntimeLockError("Runtime lock lost");
+    };
     const app = Fastify({ logger: true, bodyLimit: 30_000_000 });
     initializedApp = app;
     app.addHook("onClose", cleanup);
@@ -133,6 +138,10 @@ export async function buildApp(
             .send({ error: "This client is retired. Reload Cadence v2." });
       }
     });
+    app.addHook("preHandler", async (_request, reply) => {
+      if (lockLost || (lock && !lock.held))
+        return reply.code(503).send({ error: "Runtime lock lost" });
+    });
     app.addHook("onSend", async (request, reply, payload) => {
       if (request.url.split("?")[0] === "/sw.js")
         reply.header("Cache-Control", noStore);
@@ -159,12 +168,14 @@ export async function buildApp(
       await Promise.all(providers.map((p) => p.probe(lock?.signal)));
     const reports = new ReportService(db, providers, cfg.tz, lock?.signal),
       piano = new PianoService(db, media, previews, lock?.signal),
-      takes = new TakeService(db, media),
+      takes = new TakeService(db, media, lock?.signal),
       teacher = new TeacherService(db, media, previews, providers, lock?.signal);
     await teacher.init();
     const takeWorker = new TakeWorker(db, cfg, media, previews, takes, teacher, lock?.signal);
     takeWorker.recover();
     app.setErrorHandler((error, request, reply) => {
+      if (lockLost || (lock && !lock.held) || error instanceof RuntimeLockError)
+        return reply.code(503).send({ error: "Runtime lock lost" });
       const { statusCode, message } = classifyHttpError(error);
       request.log.error(error);
       reply.code(statusCode).send({ error: message });
@@ -183,19 +194,22 @@ export async function buildApp(
     app.get("/api/v2/tasks", async () =>
       db.prepare("SELECT * FROM tasks ORDER BY created_at").all(),
     );
-    app.post("/api/v2/tasks", async (req, reply) =>
-      reply
-        .code(201)
-        .send(saveTask(db, taskInput.parse(req.body), undefined, cfg.tz)),
-    );
+    app.post("/api/v2/tasks", async (req, reply) => {
+      const task = taskInput.parse(req.body);
+      assertOwned();
+      return reply.code(201).send(saveTask(db, task, undefined, cfg.tz));
+    });
     app.put("/api/v2/tasks/:id", async (req, reply) => {
       const { id } = idParam.parse(req.params);
       if (!db.prepare("SELECT 1 FROM tasks WHERE id=?").get(id))
         return reply.code(404).send({ error: "Task not found" });
-      return saveTask(db, taskInput.parse(req.body), id, cfg.tz);
+      const task = taskInput.parse(req.body);
+      assertOwned();
+      return saveTask(db, task, id, cfg.tz);
     });
     app.get("/api/v2/weeks/current", async () => {
       const week = weekAt(DateTime.utc(), cfg.tz);
+      assertOwned();
       return {
         weekStart: week.weekStart,
         baseline: freezeBaseline(db, week.weekStart, cfg.tz),
@@ -216,6 +230,7 @@ export async function buildApp(
       );
       if (selected.some((t) => !t))
         throw new HttpError(400, "Baseline contains missing or ineligible task");
+      assertOwned();
       editFutureBaseline(db, week, selected as Task[], cfg.tz);
       return { ok: true };
     });
@@ -225,11 +240,14 @@ export async function buildApp(
       const bounds = weekBounds(weekStart, cfg.tz);
       if (bounds.start > DateTime.utc())
         throw new HttpError(400, "Cannot report a future week");
+      assertOwned();
       return reply.code(202).send({ id: reports.enqueue(weekStart, "manual") });
     });
-    app.post("/api/v2/reports/:id/read", async (req) => ({
-      updated: reports.read(idParam.parse(req.params).id),
-    }));
+    app.post("/api/v2/reports/:id/read", async (req) => {
+      const { id } = idParam.parse(req.params);
+      assertOwned();
+      return { updated: reports.read(id) };
+    });
     app.get("/api/v2/pieces", async () =>
       db.prepare("SELECT * FROM pieces ORDER BY created_at").all(),
     );
@@ -241,6 +259,7 @@ export async function buildApp(
     );
     app.post("/api/v2/pieces", async (req, reply) => {
       const { fields, file } = await parseUpload(req);
+      assertOwned();
       const { title } = z
         .object({ title: z.string().trim().min(1).max(500) })
         .parse(fields);
@@ -250,6 +269,7 @@ export async function buildApp(
           genre: z.string().trim().max(300).default(""),
         })
         .parse(fields);
+      assertOwned();
       const piece = await piano.create(title, file, metadata);
       return reply.code(201).send(piece);
     });
@@ -266,6 +286,7 @@ export async function buildApp(
       const { pages } = z
         .object({ pages: z.array(z.number().int().positive()).min(1).max(500) })
         .parse(req.body);
+      assertOwned();
       return { id: previews.enqueue(piece, pages, false) };
     });
     app.post("/api/v2/pieces/:id/teacher", async (req, reply) => {
@@ -294,6 +315,7 @@ export async function buildApp(
       const point = pointInput.parse(req.body),
         pointId = randomUUID(),
         at = new Date().toISOString();
+      assertOwned();
       db.prepare(
         "INSERT INTO improvement_points VALUES(?,?,?,?,?,?,1,NULL,?,?)",
       ).run(
@@ -313,6 +335,7 @@ export async function buildApp(
         point = pointInput.parse(req.body);
       if (!point.version)
         return reply.code(400).send({ error: "Point version required" });
+      assertOwned();
       const result = db
         .prepare(
           "UPDATE improvement_points SET text=?,category=?,facet=?,status=?,version=version+1,updated_at=? WHERE id=? AND version=?",
@@ -346,6 +369,7 @@ export async function buildApp(
       };
     });
     app.delete("/api/v2/pieces/:id", async (req, reply) => {
+      assertOwned();
       await piano.delete(idParam.parse(req.params).id);
       return reply.code(204).send();
     });
@@ -359,6 +383,7 @@ export async function buildApp(
       if (!piano.get(id))
         return reply.code(404).send({ error: "Piece not found" });
       const { fields, file } = await parseUpload(req);
+      assertOwned();
       if (!file) throw new HttpError(400, "Take file required");
       const ext = extname(file.filename).toLowerCase();
       const type =
@@ -382,6 +407,7 @@ export async function buildApp(
         measureEnd: parseMeasure(fields.measureEnd),
         scorePages: fields.scorePages,
       });
+      assertOwned();
       return reply
         .code(202)
         .send(await takes.upload(id, type, file.data, passage));
@@ -393,6 +419,7 @@ export async function buildApp(
         reply.code(404).send({ error: "Take not found" }),
     );
     app.delete("/api/v2/takes/:id", async (req, reply) => {
+      assertOwned();
       await takes.delete(idParam.parse(req.params).id);
       return reply.code(204).send();
     });

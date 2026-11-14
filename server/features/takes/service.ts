@@ -1,3 +1,4 @@
+import { assertSignalOwned } from "../../runtime-lock.js";
 import { randomUUID } from "node:crypto";
 import {
   type Analysis,
@@ -90,6 +91,7 @@ export class TakeService {
   constructor(
     private db: Db,
     private media: MediaStore,
+    private signal?: AbortSignal,
   ) {}
   async upload(
     pieceId: string,
@@ -97,6 +99,7 @@ export class TakeService {
     data: Buffer,
     passage: Passage,
   ) {
+    assertSignalOwned(this.signal);
     if (type === "midi") midiPreflight(data);
     else if (!(
       data.subarray(0, 3).toString() === "ID3" ||
@@ -108,6 +111,7 @@ export class TakeService {
       type === "midi" ? "mid" : "mp3",
       data,
       (assetId) => {
+        assertSignalOwned(this.signal);
         // MediaStore commit uses BEGIN IMMEDIATE; counter and row are in that transaction.
         const piece = this.db
           .prepare(
@@ -188,6 +192,7 @@ export class TakeService {
     notes: string[] = [],
     teacherError?: string,
   ) {
+    assertSignalOwned(this.signal);
     return immediate(this.db, () => {
       const take = this.get(takeId);
       if (!take) throw new Error("Take not found");
@@ -312,6 +317,7 @@ export class TakeService {
     });
   }
   async delete(id: string) {
+    assertSignalOwned(this.signal);
     const take = this.get(id);
     if (!take) return;
     immediate(this.db, () => {

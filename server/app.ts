@@ -301,11 +301,16 @@ export async function buildApp(
       return reply
         .code(422)
         .send({ error: "Only MIDI and MP3 takes supported" });
+    const parseMeasure = (value: string | undefined) => {
+      if (value === undefined) return null;
+      const trimmed = value.trim();
+      return /^\d+$/.test(trimmed) ? Number(trimmed) : trimmed;
+    };
     const passage = passageSchema.parse({
       passageLabel: fields.passageLabel,
-      measureStart: fields.measureStart ? Number(fields.measureStart) : null,
-      measureEnd: fields.measureEnd ? Number(fields.measureEnd) : null,
-      scorePages: fields.scorePages ?? null,
+      measureStart: parseMeasure(fields.measureStart),
+      measureEnd: parseMeasure(fields.measureEnd),
+      scorePages: fields.scorePages,
     });
     return reply
       .code(202)

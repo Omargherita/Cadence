@@ -11,12 +11,40 @@ export type Coverage =
   | "full_musicxml"
   | "visual_pages_verified"
   | "unavailable_for_passage";
-export const passageSchema = z.object({
-  passageLabel: z.string().trim().min(1).max(200).default("Full piece"),
-  measureStart: z.number().int().positive().nullable().default(null),
-  measureEnd: z.number().int().positive().nullable().default(null),
-  scorePages: z.string().max(1000).nullable().default(null),
-});
+export const passageSchema = z
+  .object({
+    passageLabel: z
+      .string()
+      .trim()
+      .max(200)
+      .transform((value) => value || "Full piece")
+      .default("Full piece"),
+    measureStart: z.number().finite().int().positive().nullable().default(null),
+    measureEnd: z.number().finite().int().positive().nullable().default(null),
+    scorePages: z
+      .string()
+      .trim()
+      .max(1000)
+      .transform((value) => value || null)
+      .nullable()
+      .default(null),
+  })
+  .refine(
+    ({ measureStart, measureEnd }) =>
+      (measureStart === null) === (measureEnd === null),
+    {
+      message: "Measure start and end must be provided together",
+      path: ["measureEnd"],
+    },
+  )
+  .refine(
+    ({ measureStart, measureEnd }) =>
+      measureStart === null || measureEnd === null || measureEnd >= measureStart,
+    {
+      message: "Measure end must be greater than or equal to measure start",
+      path: ["measureEnd"],
+    },
+  );
 export type Passage = z.infer<typeof passageSchema>;
 export const telemetrySchema = z.object({
   duration: z.number().finite().nonnegative(),

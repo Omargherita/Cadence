@@ -7,7 +7,10 @@ import {
   eligibleMutation,
   type Evidence,
 } from "../server/features/takes/policy.js";
-import type { Mutation } from "../shared/types.js";
+import { passageSchema, type Mutation } from "../shared/types.js";
+import { buildApp } from "../server/app.js";
+import { config } from "../server/config.js";
+import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -60,6 +63,146 @@ const clean: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
   for (const fn of clean.splice(0).reverse()) await fn();
 });
+
+it("normalizes empty passage text and preserves strict JSON field types", () => {
+  for (const blank of [undefined, "", " \t\n "])
+    expect(passageSchema.parse({ passageLabel: blank, scorePages: blank }))
+      .toEqual(passage);
+  expect(passageSchema.parse({ passageLabel: " Coda ", scorePages: " 1-3 " }))
+    .toEqual({ ...passage, passageLabel: "Coda", scorePages: "1-3" });
+  for (const invalid of [null, true, 2, [], {}])
+    expect(passageSchema.safeParse({ passageLabel: invalid }).success).toBe(false);
+  for (const invalid of [true, 2, [], {}])
+    expect(passageSchema.safeParse({ scorePages: invalid }).success).toBe(false);
+  for (const invalid of [
+    1.5, 0, -1, Infinity, -Infinity, NaN, true, false, "", " ",
+    "abc", "1.5", "2", [], [2], {},
+  ]) {
+    for (const field of ["measureStart", "measureEnd"])
+      expect(passageSchema.safeParse({
+        measureStart: 2, measureEnd: 5, [field]: invalid,
+      }).success, `${field}: ${String(invalid)}`).toBe(false);
+  }
+  expect(passageSchema.parse({ measureStart: null, measureEnd: null }))
+    .toEqual(passage);
+  expect(passageSchema.parse({ measureStart: 2, measureEnd: 2 }))
+    .toEqual({ ...passage, measureStart: 2, measureEnd: 2 });
+  for (const range of [
+    { measureStart: 2 }, { measureEnd: 5 },
+    { measureStart: 2, measureEnd: null },
+    { measureStart: null, measureEnd: 5 },
+    { measureStart: 10, measureEnd: 5 },
+  ]) expect(passageSchema.safeParse(range).success).toBe(false);
+});
+
+async function passageUploadFixture() {
+  const f = await fixture();
+  clean.push(f.close);
+  const system = await buildApp({
+    db: f.db,
+    cfg: config({ CADENCE_DATA_DIR: f.dir }),
+    workers: false,
+    probeProviders: false,
+  });
+  clean.push(() => system.app.close());
+  const pieceId = crypto.randomUUID();
+  // Seed a piece without a sheet asset so rejected uploads must leave zero assets.
+  f.db.prepare(
+    "INSERT INTO pieces(id,title,file_type,created_at) VALUES(?,?,'none',?)",
+  ).run(pieceId, "Passage validation", new Date().toISOString());
+  const upload = (fields: Record<string, string>) => system.app.inject({
+    method: "POST",
+    url: `/api/v2/pieces/${pieceId}/takes`,
+    headers: {
+      "x-cadence-client-version": "2",
+      "content-type": "multipart/form-data; boundary=passage-test",
+    },
+    payload: Buffer.concat([
+      Buffer.from('--passage-test\r\nContent-Disposition: form-data; name="file"; filename="take.mid"\r\nContent-Type: audio/midi\r\n\r\n'),
+      midi,
+      Buffer.from("\r\n"),
+      ...Object.entries(fields).map(([name, value]) => Buffer.from(
+        `--passage-test\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`,
+      )),
+      Buffer.from("--passage-test--\r\n"),
+    ]),
+  });
+  const expectNoAllocations = async () => {
+    expect(f.db.prepare("SELECT COUNT(*) n FROM takes").get()).toEqual({ n: 0 });
+    expect(f.db.prepare("SELECT COUNT(*) n FROM media_assets").get()).toEqual({ n: 0 });
+    const entries = await readdir(system.media.root, {
+      recursive: true, withFileTypes: true,
+    });
+    expect(entries.filter((entry) => !entry.isDirectory())).toEqual([]);
+    expect(system.media.activeUploads.size).toBe(0);
+    expect(f.db.prepare("SELECT next_take_number FROM pieces WHERE id=?")
+      .get(pieceId)).toEqual({ next_take_number: 1 });
+  };
+  return { ...f, system, pieceId, upload, expectNoAllocations };
+}
+
+it("rejects invalid multipart measure ranges before allocating rows or media files", async () => {
+  const f = await passageUploadFixture();
+  const cases: Record<string, string>[] = [
+    { measureStart: "2" },
+    { measureEnd: "5" },
+    { measureStart: "10", measureEnd: "5" },
+  ];
+  for (const invalid of ["abc", "1.5", "0", "-2", "Infinity", "NaN", "true", "", " ", "1e2", "0x10"])
+    for (const field of ["measureStart", "measureEnd"])
+      cases.push({ measureStart: "2", measureEnd: "5", [field]: invalid });
+  for (const fields of cases) {
+    const response = await f.upload(fields);
+    expect(response.statusCode, JSON.stringify(fields)).toBe(400);
+    expect(response.json().error).toContain("measure");
+    await f.expectNoAllocations();
+  }
+});
+
+it("accepts full-piece and paired-range multipart uploads with normalized passage text", async () => {
+  const f = await passageUploadFixture();
+  const cases: Record<string, string>[] = [
+    {},
+    { passageLabel: "", scorePages: "" },
+    { passageLabel: " \t ", scorePages: " \t " },
+    { passageLabel: " Coda ", measureStart: "2", measureEnd: "5", scorePages: " 1-3 " },
+    { measureStart: " 2 ", measureEnd: " 2 " },
+  ];
+  for (const fields of cases) {
+    const response = await f.upload(fields);
+    expect(response.statusCode, JSON.stringify(fields)).toBe(202);
+    const expected = {
+      passageLabel: fields.passageLabel?.trim() || "Full piece",
+      measureStart: fields.measureStart ? Number(fields.measureStart) : null,
+      measureEnd: fields.measureEnd ? Number(fields.measureEnd) : null,
+      scorePages: fields.scorePages?.trim() || null,
+    };
+    expect(JSON.parse(response.json().passage_json)).toEqual(expected);
+    const row = f.db.prepare("SELECT passage_json FROM takes WHERE id=?")
+      .get(response.json().id) as { passage_json: string };
+    expect(JSON.parse(row.passage_json)).toEqual(expected);
+  }
+  expect(f.db.prepare("SELECT COUNT(*) n FROM takes").get()).toEqual({ n: 5 });
+  expect(f.db.prepare("SELECT COUNT(*) n FROM media_assets").get()).toEqual({ n: 5 });
+});
+
+it("rejects loose JSON measure coercions through the teacher endpoint", async () => {
+  const f = await passageUploadFixture();
+  for (const invalid of [true, false, [], [2], {}, "2", "abc", "1.5", "", " ", 1.5, 0, -1]) {
+    for (const field of ["measureStart", "measureEnd"]) {
+      const response = await f.system.app.inject({
+        method: "POST",
+        url: `/api/v2/pieces/${f.pieceId}/teacher`,
+        headers: { "x-cadence-client-version": "2" },
+        payload: { measureStart: 2, measureEnd: 5, [field]: invalid },
+      });
+      expect(response.statusCode).toBe(400);
+      expect(response.json().error).toContain(field);
+      await f.expectNoAllocations();
+    }
+  }
+});
+
 const change = (
   action: Mutation["action"],
   facet: Mutation["facet"],

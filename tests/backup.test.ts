@@ -594,6 +594,26 @@ it.each(["absent", "present"])("fences startup during an incomplete restore with
   expect(await readFile(join(dir, ".restore-in-progress"), "utf8")).toBe("interrupted recovery");
 });
 
+it("refuses startup with a dangling recovery guard symlink without creating database or media directories", async () => {
+  const dir = await root();
+  const marker = join(dir, ".restore-in-progress");
+  await symlink(join(dir, "missing-recovery"), marker);
+  await expect(buildApp({ cfg: config({ CADENCE_DATA_DIR: dir }), workers: false, probeProviders: false }))
+    .rejects.toThrow(/Incomplete restore.*\.restore-in-progress/);
+  await expect(lstat(join(dir, "db"))).rejects.toMatchObject({ code: "ENOENT" });
+  await expect(lstat(join(dir, "media"))).rejects.toMatchObject({ code: "ENOENT" });
+  await exec("flock", ["-n", join(dir, ".runtime.lock"), "true"]);
+  expect((await lstat(marker)).isSymbolicLink()).toBe(true);
+});
+
+it("propagates non-ENOENT recovery guard stat errors during startup", async () => {
+  const dir = join(await root(), "not-a-directory");
+  await writeFile(dir, "file instead of data directory");
+  await expect(buildApp({ cfg: config({ CADENCE_DATA_DIR: dir }), runtimeLock: false, workers: false, probeProviders: false }))
+    .rejects.toMatchObject({ code: "ENOTDIR", syscall: "lstat", path: join(dir, ".restore-in-progress") });
+  expect(await readFile(dir, "utf8")).toBe("file instead of data directory");
+});
+
 it.each(["file", "dangling-symlink"])("refuses another restore with an existing %s recovery guard", async (kind) => {
   const { dir, source } = await restoreFixture();
   const marker = join(dir, ".restore-in-progress");

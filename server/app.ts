@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
 import multipart from "@fastify/multipart";
 import fastifyStatic from "@fastify/static";
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join, extname } from "node:path";
 import { z } from "zod";
@@ -82,7 +82,7 @@ export async function buildApp(
     })();
   };
   try {
-    if (existsSync(join(cfg.dataDir, ".restore-in-progress")))
+    if (lstatSync(join(cfg.dataDir, ".restore-in-progress"), { throwIfNoEntry: false }))
       throw new Error("Incomplete restore: .restore-in-progress exists; recover prior state before starting Cadence");
     const dbPath = join(cfg.dataDir, "db/app.db");
     if (!options.db && !existsSync(dbPath))

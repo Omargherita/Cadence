@@ -582,3 +582,99 @@ it("rejects a bundle symlink disguised with trailing slash and dot components", 
   expect(result.stderr).toContain("not a symlink");
   expect(await liveSnapshot(dir)).toEqual(before);
 });
+
+it.each(["absent", "present"])("fences startup during an incomplete restore with %s database and no media", async (database) => {
+  const dir = await root();
+  if (database === "present") openDb(join(dir, "db/app.db")).close();
+  await writeFile(join(dir, ".restore-in-progress"), "interrupted recovery");
+  await expect(buildApp({ cfg: config({ CADENCE_DATA_DIR: dir }), workers: false, probeProviders: false }))
+    .rejects.toThrow(/Incomplete restore.*\.restore-in-progress/);
+  await expect(stat(join(dir, "media"))).rejects.toMatchObject({ code: "ENOENT" });
+  await exec("flock", ["-n", join(dir, ".runtime.lock"), "true"]);
+  expect(await readFile(join(dir, ".restore-in-progress"), "utf8")).toBe("interrupted recovery");
+});
+
+it.each(["file", "dangling-symlink"])("refuses another restore with an existing %s recovery guard", async (kind) => {
+  const { dir, source } = await restoreFixture();
+  const marker = join(dir, ".restore-in-progress");
+  if (kind === "file") await writeFile(marker, "prior recovery");
+  else await symlink(join(dir, "missing-recovery"), marker);
+  const before = await liveSnapshot(dir);
+  const result = await restore(dir, [source]);
+  expect(result.code).not.toBe(0);
+  expect(result.stderr).toContain(".restore-in-progress exists");
+  expect(await liveSnapshot(dir)).toEqual(before);
+  expect(await entries(join(dir, "restore-archives"))).toEqual([]);
+  expect((await readdir(dir)).filter((name) => name.startsWith(".restore-staging-"))).toEqual([]);
+  expect((await lstat(marker)).isSymbolicLink()).toBe(kind === "dangling-symlink");
+});
+
+async function signalAtSwap(boundary: number, failRollback = false) {
+  const bin = join(await root(), "bin");
+  await mkdir(bin);
+  const mv = (await exec("which", ["mv"])).stdout.trim();
+  // Signal the waiting restore shell after the real rename, before it can run
+  // its next statement. The counter is outside the recovery directories.
+  await writeFile(join(bin, "mv"), `#!/usr/bin/env bash
+set -eu
+src="\${@: -2:1}"
+if [[ "$FAIL_ROLLBACK" == true && "$src" == *'/restore-archives/'*'/db' ]]; then
+  echo 'Injected rollback failure' >&2
+  exit 1
+fi
+[[ -f "$CADENCE_DATA_DIR/.restore-in-progress" ]] || exit 91
+"$REAL_MV" "$@"
+n=0
+[[ ! -f "$MOVE_COUNT" ]] || read -r n < "$MOVE_COUNT"
+n=$((n + 1))
+printf '%s\\n' "$n" > "$MOVE_COUNT"
+if [[ "$n" == "$SIGNAL_MOVE" ]]; then kill -TERM "$PPID"; fi
+`, { mode: 0o700 });
+  return {
+    PATH: `${bin}:${process.env.PATH}`, REAL_MV: mv, MOVE_COUNT: join(bin, "count"),
+    SIGNAL_MOVE: String(boundary), FAIL_ROLLBACK: String(failRollback),
+  };
+}
+
+it.each([1, 2, 3, 4])("rolls back DB, sidecars, and media when SIGTERM arrives at swap move %i", async (boundary) => {
+  const { dir, source } = await restoreFixture();
+  await file(dir, "takes/prior.mid", "prior media");
+  await writeFile(join(dir, "db/app.db-wal"), "prior WAL");
+  await writeFile(join(dir, "db/app.db-shm"), "prior SHM");
+  const before = await liveSnapshot(dir);
+  const result = await restore(dir, [source], await signalAtSwap(boundary));
+  expect(result.code, result.stderr).toBe(143);
+  expect(await liveSnapshot(dir)).toEqual(before);
+  await expect(lstat(join(dir, ".restore-in-progress"))).rejects.toMatchObject({ code: "ENOENT" });
+  expect((await readdir(dir)).filter((name) => name.startsWith(".restore-staging-"))).toEqual([]);
+  await exec("flock", ["-n", join(dir, ".runtime.lock"), "true"]);
+});
+
+it("retains all recovery artifacts after rollback failure and fences startup and another restore", async () => {
+  const { dir, source } = await restoreFixture();
+  await file(dir, "takes/prior.mid", "prior media");
+  await writeFile(join(dir, "db/app.db-wal"), "prior WAL");
+  await writeFile(join(dir, "db/app.db-shm"), "prior SHM");
+  const before = await liveSnapshot(dir);
+  const result = await restore(dir, [source], await signalAtSwap(3, true));
+  expect(result.code).not.toBe(0);
+  expect(result.stderr).toContain("Injected rollback failure");
+  expect(result.stderr).toContain("Rollback failed; retained");
+  const marker = await readFile(join(dir, ".restore-in-progress"), "utf8");
+  const staging = join(dir, (await readdir(dir)).find((name) => name.startsWith(".restore-staging-"))!);
+  const archive = join(dir, "restore-archives", (await readdir(join(dir, "restore-archives")))[0]!);
+  expect(marker).toBe(`bundle=${source}\nstaging=${staging}\narchive=${archive}\n`);
+  expect((await stat(staging)).isDirectory()).toBe(true);
+  expect((await stat(archive)).isDirectory()).toBe(true);
+  expect(await readFile(join(staging, "db/app.db"))).toEqual(await readFile(join(source, "app.db")));
+  for (const name of ["app.db", "app.db-wal", "app.db-shm"]) {
+    expect((await readFile(join(archive, "db", name))).toString("base64")).toBe(before.db[name]);
+  }
+  await expect(buildApp({ cfg: config({ CADENCE_DATA_DIR: dir }), workers: false, probeProviders: false }))
+    .rejects.toThrow(/Incomplete restore.*\.restore-in-progress/);
+  await exec("flock", ["-n", join(dir, ".runtime.lock"), "true"]);
+  const retry = await restore(dir, [source]);
+  expect(retry.code).not.toBe(0);
+  expect(retry.stderr).toContain(".restore-in-progress exists");
+  expect(await readFile(join(dir, ".restore-in-progress"), "utf8")).toBe(marker);
+});

@@ -82,6 +82,8 @@ export async function buildApp(
     })();
   };
   try {
+    if (existsSync(join(cfg.dataDir, ".restore-in-progress")))
+      throw new Error("Incomplete restore: .restore-in-progress exists; recover prior state before starting Cadence");
     const dbPath = join(cfg.dataDir, "db/app.db");
     if (!options.db && !existsSync(dbPath))
       await assertMediaRecoverySafe(cfg.dataDir);

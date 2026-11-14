@@ -22,6 +22,7 @@ for name in db media; do
   [[ ! -L "${DATA}/${name}" ]] || fail "Unsafe live ${name}: symlink"
   [[ ! -e "${DATA}/${name}" || -d "${DATA}/${name}" ]] || fail "Live ${name} must be a directory"
 done
+[[ ! -e "${DATA}/.restore-in-progress" && ! -L "${DATA}/.restore-in-progress" ]] || fail 'Incomplete restore: .restore-in-progress exists; recover prior state before restoring'
 [[ "${DATA}" != "${BUNDLE}" && "${DATA}" != "${BUNDLE}/"* && "${BUNDLE}" != "${DATA}/db" && "${BUNDLE}" != "${DATA}/db/"* && "${BUNDLE}" != "${DATA}/media" && "${BUNDLE}" != "${DATA}/media/"* ]] || fail 'Bundle overlaps live runtime directories'
 [[ -f "${BUNDLE}/app.db" && ! -L "${BUNDLE}/app.db" ]] || fail 'Bundle app.db must be a regular non-symlink file'
 [[ -d "${BUNDLE}/media" && ! -L "${BUNDLE}/media" ]] || fail 'Bundle media must be a non-symlink directory'
@@ -56,30 +57,56 @@ validate() {
 validate "${BUNDLE}/app.db" "${BUNDLE}/media" || fail 'Bundle verification failed'
 STAGING=''
 ARCHIVE=''
-moved_db=false
-moved_media=false
-installed_db=false
-installed_media=false
 swapping=false
-committed=false
+committed=0
+defer_signals=false
+interrupted=0
+signal_exit() {
+  interrupted="$1"
+  if [[ "${defer_signals}" = false ]]; then exit "${interrupted}"; fi
+}
 cleanup() {
-  local status=$?
-  trap - EXIT INT TERM HUP
-  if [[ "${swapping}" = true && "${committed}" = false ]]; then
-    # Keep recovery copies if rollback itself fails. Never delete the archive.
-    if [[ "${installed_db}" = true ]]; then mv -T -- "${DATA}/db" "${STAGING}/db" || status=1; fi
-    if [[ "${installed_media}" = true ]]; then mv -T -- "${DATA}/media" "${STAGING}/media" || status=1; fi
-    if [[ "${moved_db}" = true ]]; then mv -T -- "${ARCHIVE}/db" "${DATA}/db" || status=1; fi
-    if [[ "${moved_media}" = true ]]; then mv -T -- "${ARCHIVE}/media" "${DATA}/media" || status=1; fi
+  local status=$? rollback_ok=true name
+  trap - EXIT
+  # Recovery must finish even if another catchable signal arrives.
+  trap '' INT TERM HUP
+  if [[ "${swapping}" = true && "${committed}" = 0 ]]; then
+    for name in db media; do
+      # A missing staged directory means its rename into live data completed,
+      # even if a signal ran before the next shell statement.
+      if [[ ! -e "${STAGING}/${name}" ]]; then
+        if [[ -e "${DATA}/${name}" ]]; then
+          mv -T -- "${DATA}/${name}" "${STAGING}/${name}" || rollback_ok=false
+        else
+          rollback_ok=false
+        fi
+      fi
+      if [[ -n "${ARCHIVE}" && -e "${ARCHIVE}/${name}" ]]; then
+        if [[ ! -e "${DATA}/${name}" ]]; then
+          mv -T -- "${ARCHIVE}/${name}" "${DATA}/${name}" || rollback_ok=false
+        else
+          rollback_ok=false
+        fi
+      fi
+    done
+    sync -f "${DATA}" || rollback_ok=false
     echo "Restore swap failed; prior state rollback attempted (archive: ${ARCHIVE:-none})" >&2
   fi
-  [[ -z "${STAGING}" ]] || rm -rf -- "${STAGING}"
+  if [[ "${rollback_ok}" = true ]]; then
+    if [[ "${swapping}" = true ]]; then
+      rm -f -- "${DATA}/.restore-in-progress" && sync -f "${DATA}" || { status=1; rollback_ok=false; }
+    fi
+    if [[ "${rollback_ok}" = true && -n "${STAGING}" ]]; then rm -rf -- "${STAGING}" || status=1; fi
+  else
+    status=1
+    echo "Rollback failed; retained .restore-in-progress, staging: ${STAGING}, archive: ${ARCHIVE:-none}" >&2
+  fi
   exit "${status}"
 }
 trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-trap 'exit 129' HUP
+trap 'signal_exit 130' INT
+trap 'signal_exit 143' TERM
+trap 'signal_exit 129' HUP
 STAGING="$(mktemp -d "${DATA}/.restore-staging-XXXXXXXX")"
 mkdir -- "${STAGING}/db" "${STAGING}/media"
 cp -p -- "${BUNDLE}/app.db" "${STAGING}/db/app.db"
@@ -95,12 +122,23 @@ if [[ -e "${DATA}/db" || -e "${DATA}/media" ]]; then
   mkdir -p -- "${DATA}/restore-archives"
   ARCHIVE="$(mktemp -d "${DATA}/restore-archives/pre-restore-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXXXX")"
 fi
+# Persist the recovery fence before any live rename. Defer signals until the
+# filesystem state can be inspected by cleanup, including at mv boundaries.
+defer_signals=true
 swapping=true
-if [[ -e "${DATA}/db" ]]; then mv -T -- "${DATA}/db" "${ARCHIVE}/db"; moved_db=true; fi
-if [[ -e "${DATA}/media" ]]; then mv -T -- "${DATA}/media" "${ARCHIVE}/media"; moved_media=true; fi
-mv -T -- "${STAGING}/db" "${DATA}/db"; installed_db=true
-mv -T -- "${STAGING}/media" "${DATA}/media"; installed_media=true
+printf 'bundle=%s\nstaging=%s\narchive=%s\n' "${BUNDLE}" "${STAGING}" "${ARCHIVE}" > "${DATA}/.restore-in-progress"
 sync -f "${DATA}"
-committed=true
+[[ ${interrupted} -eq 0 ]] || exit "${interrupted}"
+if [[ -e "${DATA}/db" ]]; then mv -T -- "${DATA}/db" "${ARCHIVE}/db"; fi
+[[ ${interrupted} -eq 0 ]] || exit "${interrupted}"
+if [[ -e "${DATA}/media" ]]; then mv -T -- "${DATA}/media" "${ARCHIVE}/media"; fi
+[[ ${interrupted} -eq 0 ]] || exit "${interrupted}"
+mv -T -- "${STAGING}/db" "${DATA}/db"
+[[ ${interrupted} -eq 0 ]] || exit "${interrupted}"
+mv -T -- "${STAGING}/media" "${DATA}/media"
+sync -f "${DATA}"
+# One builtin checks the pending signal and commits, leaving no trap boundary
+# between the check and the assignment.
+(( interrupted == 0 && (committed = 1) )) || exit "${interrupted}"
 printf 'Restored bundle: %s\nTarget data directory: %s\n' "${BUNDLE}" "${DATA}"
 [[ -z "${ARCHIVE}" ]] || printf 'Pre-restore archive: %s\n' "${ARCHIVE}"

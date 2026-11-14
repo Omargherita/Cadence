@@ -48,7 +48,13 @@ export function passageKey(p: Passage) {
       }
       const first = Number(match[1]),
         last = Number(match[2] ?? match[1]);
-      if (first < 1 || last < first || last - first > 500) {
+      if (
+        !Number.isSafeInteger(first) ||
+        !Number.isSafeInteger(last) ||
+        first < 1 ||
+        last < first ||
+        last - first > 500
+      ) {
         valid = false;
         break;
       }

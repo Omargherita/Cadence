@@ -9,6 +9,53 @@ import {
 } from "../server/features/takes/policy.js";
 import type { Mutation } from "../shared/types.js";
 import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+it("bounds score page expansion and falls back for unsafe endpoints without hanging", () => {
+  const cases: [string, string | number[]][] = [
+    ["9007199254740992", "9007199254740992"],
+    ["9007199254740992-9007199254740993", "9007199254740992-9007199254740993"],
+    ["9007199254740991-9007199254740992", "9007199254740991-9007199254740992"],
+    ["1-9007199254740992", "1-9007199254740992"],
+    ["9".repeat(309), "9".repeat(309)],
+    ["1e30", "1e30"],
+    ["1-3, 2, 5", [1, 2, 3, 5]],
+    ["1-501", Array.from({ length: 501 }, (_, i) => i + 1)],
+    ["1-502", "1-502"],
+    ["9007199254740991", [Number.MAX_SAFE_INTEGER]],
+    ["0", "0"],
+    ["3-1", "3-1"],
+    [" 1-3, invalid ", "1-3, invalid"],
+  ];
+  // A Vitest timeout cannot interrupt a synchronous infinite loop in passageKey.
+  const child = spawnSync(
+    process.execPath,
+    [
+      "--import",
+      "tsx",
+      "--input-type=module",
+      "--eval",
+      `import { passageKey } from ${JSON.stringify(new URL("../server/features/takes/service.ts", import.meta.url).href)};
+       const { passage, pages } = JSON.parse(process.argv[1]);
+       console.log(JSON.stringify(pages.map(scorePages =>
+         JSON.parse(passageKey({ ...passage, scorePages })).pages)));`,
+      JSON.stringify({ passage, pages: cases.map(([pages]) => pages) }),
+    ],
+    {
+      cwd: fileURLToPath(new URL("..", import.meta.url)),
+      encoding: "utf8",
+      timeout: 5000,
+      killSignal: "SIGKILL",
+    },
+  );
+  expect(child.error, child.stderr).toBeUndefined();
+  expect(child.status, child.stderr).toBe(0);
+  const results = JSON.parse(child.stdout);
+  for (const [index, [pages, expected]] of cases.entries())
+    expect(results[index], `scorePages: ${pages}`).toEqual(expected);
+});
+
 const clean: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
   for (const fn of clean.splice(0).reverse()) await fn();

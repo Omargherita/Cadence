@@ -9,12 +9,12 @@ npm ci
 npm run typecheck
 npm run build                 # clean dist/ and client/dist/, then build server + client
 npm test
+npm run desktop:package       # assemble release/linux-unpacked/cadence for desktop and E2E checks
+npm run test:e2e              # run packaged Electron desktop E2E checks under Xvfb
 npx playwright install chromium
-npm run test:e2e              # build client first, then run browser checks
+npm run test:e2e:web-sw       # run Chromium service-worker retirement check
 CADENCE_DATA_DIR=/tmp/cadence-v2-stage CADENCE_PYTHON_BIN=/home/omar/.local/share/cadence/v2/analyzer-venv/bin/python CADENCE_PORT=15007 npm start
 ```
-
-Direct `npx playwright test` also builds the client before starting its server; `npm run test:e2e` skips that second build with `CADENCE_E2E_CLIENT_BUILT=1`.
 
 `CADENCE_DATA_DIR` defaults to `~/.local/share/cadence/v2`; `CADENCE_PYTHON_BIN` defaults to its `analyzer-venv/bin/python`. Environment paths must be absolute. See `.env.example`. For frontend development, run `npm run dev` and `npm run dev -w client` separately; Vite proxies API requests to port 5006. The server's `npm run dev` sets `NODE_ENV=development`, which trusts the Vite dev proxy hosts `localhost:5173`, `127.0.0.1:5173`, and `[::1]:5173` by default. Override these defaults with the comma-separated `CADENCE_ALLOWED_HOSTS`; an explicitly empty value disables them. Production, test, and unset `NODE_ENV` receive no additional allowed hosts by default. Mutations still require a matching Origin when one is supplied.
 
@@ -31,7 +31,7 @@ CADENCE_RUN_CLI_INTEGRATION=1 npx vitest run tests/providers.test.ts
 
 The replacement `/sw.js` retires legacy workers, purges Cache Storage, unregisters itself, and reloads open tabs. HTML is no-store. Legacy `CadenceLocalDb` queues are inspected read-only and exportable, including attached files; dismissing the banner never deletes or replays records.
 
-Automated acceptance checks use temporary SQLite/media roots. Browser checks use a disposable server on port 15976 with deterministic providers; the opt-in CLI test retains real integration capability. PDF/OSMD browser dependencies are loaded on demand. Startup adopts published previews before moving unreferenced media into `media/.orphans/<timestamp>/<relative_path>` for recovery; repeat startups leave quarantine intact. Startup refuses to create a missing database or reconcile an empty media database when durable media exists. Restore the matching `db/app.db` from backup or correct `CADENCE_DATA_DIR` before restarting.
+Automated acceptance checks use temporary SQLite/media roots. Desktop E2E checks launch the packaged Electron app (`release/linux-unpacked/cadence`) with isolated temporary directories and deterministic provider shims, while `npm run test:e2e:web-sw` verifies legacy service-worker retirement in Chromium; the opt-in CLI test retains real integration capability. PDF/OSMD browser dependencies are loaded on demand. Startup adopts published previews before moving unreferenced media into `media/.orphans/<timestamp>/<relative_path>` for recovery; repeat startups leave quarantine intact. Startup refuses to create a missing database or reconcile an empty media database when durable media exists. Restore the matching `db/app.db` from backup or correct `CADENCE_DATA_DIR` before restarting.
 
 The v2 layout is `client/` (React), `server/` (Fastify), `shared/` (schemas), `analyzer/` (DSP), and `scripts/` (operations). Production runs from `dist/server/index.js` and `client/dist/`; runtime data stays outside the repository.
 

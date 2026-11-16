@@ -78,12 +78,17 @@ export async function buildApp(options: BuildOptions = {}) {
         }
       },
     });
+  const activeRequests = new Set<FastifyRequest>();
   let cleanupPromise: Promise<void> | undefined;
+  let socketReaper: NodeJS.Timeout | undefined;
+  let socketForceTimer: NodeJS.Timeout | undefined;
   const cleanup = () => {
     shuttingDown = true;
+    if (socketReaper) clearInterval(socketReaper);
+    if (socketForceTimer) clearInterval(socketForceTimer);
     return cleanupPromise ??= (async () => {
       timers.forEach(clearInterval);
-      await Promise.allSettled([...inFlight]);
+      while (inFlight.size > 0) await Promise.allSettled([...inFlight]);
       try {
         if (ownedDb?.open) ownedDb.close();
       } finally {
@@ -109,11 +114,50 @@ export async function buildApp(options: BuildOptions = {}) {
     };
     const app = Fastify({ logger: true, bodyLimit: 30_000_000 });
     initializedApp = app;
+    app.addHook("preClose", async () => {
+      shuttingDown = true;
+      timers.forEach(clearInterval);
+      app.server.closeIdleConnections();
+      socketReaper ??= setInterval(() => app.server.closeIdleConnections(), 25).unref();
+      socketForceTimer ??= setInterval(() => {
+        if (inFlight.size === 0 && activeRequests.size === 0) app.server.closeAllConnections();
+      }, 1_000).unref();
+    });
+    app.addHook("onRoute", (routeOptions) => {
+      const handler = routeOptions.handler;
+      routeOptions.handler = function (request, reply) {
+        if (shuttingDown) return reply.code(503).send({ error: "Server shutting down" });
+        const result = handler.call(this, request, reply);
+        if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+          const tracked = Promise.resolve(result);
+          inFlight.add(tracked);
+          void tracked.then(
+            () => { inFlight.delete(tracked); },
+            () => { inFlight.delete(tracked); },
+          );
+          return tracked;
+        }
+        return result;
+      };
+    });
+    app.addHook("onSend", async (_request, reply, payload) => {
+      if (shuttingDown) reply.header("Connection", "close");
+      return payload;
+    });
+    app.addHook("onResponse", async (request) => {
+      activeRequests.delete(request);
+    });
+    app.addHook("onRequestAbort", async (request) => {
+      activeRequests.delete(request);
+    });
     app.addHook("onClose", cleanup);
     // Runs before parsing, multipart consumption, static dispatch, or any handler.
     app.addHook("onRequest", async (request, reply) => {
       if (lockLost || (lock && !lock.held))
         return reply.code(503).send({ error: "Runtime lock lost" });
+      if (shuttingDown)
+        return reply.code(503).send({ error: "Server shutting down" });
+      activeRequests.add(request);
       const host = parseHost(request.headers.host);
       const address = app.server.address();
       const listeningPort = address && typeof address === "object"

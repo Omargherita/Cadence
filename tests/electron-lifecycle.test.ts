@@ -9,6 +9,8 @@ import { createDesktopSecurity } from "../electron/security.js";
 import { config } from "../server/config.js";
 import { acquireRuntimeLock } from "../server/runtime-lock.js";
 import { PreviewService } from "../server/features/piano/previews.js";
+import { MediaStore } from "../server/features/piano/media-store.js";
+import { xml } from "./helpers.js";
 
 const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
@@ -410,6 +412,82 @@ describe("desktop lifecycle", () => {
     const lock = await acquireRuntimeLock(dir);
     await lock.release();
     worker.mockRestore();
+  });
+
+  it("closes promptly even when an idle or preconnect TCP socket stays open", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cadence-lifecycle-socket-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const { createConnection } = await import("node:net");
+    const backend = await startServer({ token: "desktop-token", onLockLost: vi.fn() }, {
+      cfg: config(process.env, { dataDir: dir }), workers: false, probeProviders: false,
+    });
+    cleanups.push(() => backend.close().catch(() => {}));
+    const socket = createConnection({ host: "127.0.0.1", port: backend.port });
+    cleanups.push(async () => { socket.destroy(); });
+    await new Promise<void>((resolve, reject) => {
+      socket.once("connect", () => resolve());
+      socket.once("error", reject);
+    });
+    const closed = new Promise<void>((resolve) => socket.once("close", () => resolve()));
+    const startedAt = Date.now();
+    await backend.close();
+    await closed;
+    expect(Date.now() - startedAt).toBeLessThan(5_000);
+    const lock = await acquireRuntimeLock(dir);
+    await lock.release();
+  });
+
+  it("retains runtime ownership and SQLite until an in-flight HTTP media deletion finishes past the 1s socket reaper", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cadence-lifecycle-http-drain-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const backend = await startServer({ token: "desktop-token", onLockLost: vi.fn() }, {
+      cfg: config(process.env, { dataDir: dir }), workers: false, probeProviders: false,
+    });
+    cleanups.push(() => backend.close().catch(() => {}));
+    const headers = {
+      "x-cadence-desktop-token": "desktop-token",
+      "x-cadence-client-version": "2",
+    };
+    const form = new FormData();
+    form.append("title", "In-flight delete piece");
+    form.append("file", new Blob([xml], { type: "application/xml" }), "score.musicxml");
+    const created = await fetch(`http://127.0.0.1:${backend.port}/api/v2/pieces`, {
+      method: "POST",
+      headers,
+      body: form,
+    });
+    expect(created.status).toBe(201);
+    const piece = await created.json() as { id: string };
+
+    const entered = deferred();
+    const gate = deferred();
+    const originalRemove = MediaStore.prototype.remove;
+    const removeSpy = vi.spyOn(MediaStore.prototype, "remove").mockImplementation(async function (this: MediaStore, id: string) {
+      entered.resolve();
+      await gate.promise;
+      return await originalRemove.call(this, id);
+    });
+    cleanups.push(async () => { gate.resolve(); removeSpy.mockRestore(); });
+
+    const deletion = fetch(`http://127.0.0.1:${backend.port}/api/v2/pieces/${piece.id}`, {
+      method: "DELETE",
+      headers,
+    });
+    await entered.promise;
+
+    let closed = false;
+    const closing = backend.close().then(() => { closed = true; });
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    expect(closed).toBe(false);
+    await expect(acquireRuntimeLock(dir)).rejects.toThrow();
+
+    gate.resolve();
+    const deleteResponse = await deletion;
+    expect(deleteResponse.ok).toBe(true);
+    await closing;
+    removeSpy.mockRestore();
+    const lock = await acquireRuntimeLock(dir);
+    await lock.release();
   });
 
 });

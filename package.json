@@ -14,7 +14,8 @@
     "start": "node dist/server/index.js",
     "dev": "NODE_ENV=development tsx server/index.ts",
     "test": "vitest run",
-    "test:e2e": "npm run build -w client && CADENCE_E2E_CLIENT_BUILT=1 playwright test",
+    "test:e2e": "xvfb-run -a -s \"-screen 0 1440x1000x24\" env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 playwright test",
+    "test:e2e:web-sw": "playwright test --config playwright.web-sw.config.ts",
     "desktop:compile": "rm -rf dist-electron && tsc -p tsconfig.electron.json && mkdir -p dist-electron/server/data && cp server/data/*.json dist-electron/server/data/ && cp deploy/desktop/cadence-256.png dist-electron/cadence-256.png",
     "desktop:build": "npm run build && npm run desktop:compile && node scripts/build-electron-native.mjs",
     "desktop:package": "npm run desktop:build && electron-builder --config electron-builder.yml --linux dir"

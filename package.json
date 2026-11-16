@@ -15,7 +15,8 @@
     "dev": "NODE_ENV=development tsx server/index.ts",
     "test": "vitest run",
     "test:e2e": "npm run build -w client && CADENCE_E2E_CLIENT_BUILT=1 playwright test",
-    "desktop:compile": "rm -rf dist-electron && tsc -p tsconfig.electron.json && mkdir -p dist-electron/server/data && cp server/data/*.json dist-electron/server/data/"
+    "desktop:compile": "rm -rf dist-electron && tsc -p tsconfig.electron.json && mkdir -p dist-electron/server/data && cp server/data/*.json dist-electron/server/data/",
+    "desktop:build": "npm run build && npm run desktop:compile && node scripts/build-electron-native.mjs"
   },
   "dependencies": {
     "@fastify/multipart": "^9.0.0",
@@ -25,7 +26,6 @@
     "fastify": "^5.0.0",
     "jszip": "^3.10.1",
     "luxon": "^3.0.0",
-    "sharp": "^0.35.5",
     "zod": "^4.0.0"
   },
   "devDependencies": {
@@ -35,6 +35,7 @@
     "@types/node": "^24.0.0",
     "electron": "45.3.3",
     "electron-builder": "26.18.0",
+    "sharp": "^0.35.5",
     "tsx": "^4.0.0",
     "typescript": "^5.9.0",
     "vitest": "^5.1.0"

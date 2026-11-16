@@ -6,6 +6,8 @@ import { buildApp } from "../server/app.js";
 import { config } from "../server/config.js";
 import { dirname, join } from "node:path";
 import sharp from "sharp";
+import { validImage } from "../server/features/piano/previews.js";
+import { runProcess } from "../server/providers/process.js";
 import { fixture, pdf, midi, passage } from "./helpers.js";
 const clean: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
@@ -19,6 +21,61 @@ const appOptions = (dataDir: string) => ({
   cfg: config({ CADENCE_DATA_DIR: dataDir }),
   workers: false,
   probeProviders: false,
+});
+it.each(["png", "jpeg", "webp"] as const)("validates still %s images", async (format) => {
+  const dir = await mkdtemp(join(tmpdir(), "cadence-image-"));
+  clean.push(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, "image.png");
+  const bytes = await sharp(await png()).toFormat(format).toBuffer();
+  await writeFile(path, bytes);
+  expect(await validImage(path)).toBe(true);
+  expect(await validImage(path, true)).toBe(format === "png");
+  await writeFile(path, bytes.subarray(0, Math.floor(bytes.length / 2)));
+  expect(await validImage(path)).toBe(false);
+});
+it("rejects empty, non-image, corrupt and oversized image data", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "cadence-invalid-image-"));
+  clean.push(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, "image.png");
+  const corrupt = await png();
+  corrupt.fill(0, 45, corrupt.length - 12);
+  // A tiny PNG with a valid oversized IHDR avoids allocating a huge fixture.
+  const oversized = await png();
+  oversized.writeUInt32BE(40_000_001, 16);
+  let crc = 0xffffffff;
+  for (const byte of oversized.subarray(12, 29)) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
+  }
+  oversized.writeUInt32BE((crc ^ 0xffffffff) >>> 0, 29);
+  for (const bytes of [Buffer.alloc(0), Buffer.from("not an image"), corrupt, oversized]) {
+    await writeFile(path, bytes);
+    expect(await validImage(path)).toBe(false);
+  }
+});
+it("propagates ownership aborts during image validation", async () => {
+  const controller = new AbortController();
+  const reason = new Error("ownership lost");
+  controller.abort(reason);
+  await expect(validImage("unused.png", false, controller.signal)).rejects.toThrow(reason);
+});
+it.each(["jpeg", "webp"] as const)("converts %s sheet images to PNG previews", async (format) => {
+  const f = await fixture();
+  clean.push(f.close);
+  const piece = await f.piano.create("Image sheet", {
+    filename: `score.${format}`,
+    data: await sharp(await png()).toFormat(format).toBuffer(),
+  });
+  await f.previews.runNext();
+  expect(f.piano.get(piece.id)!.preview_status).toBe("initial_ready");
+  const path = await f.media.path(f.previews.target(piece.id, 1));
+  expect(path.endsWith("page-1.png")).toBe(true);
+  expect(await validImage(path, true)).toBe(true);
+  const probe = await runProcess("ffprobe", ["-v", "error", "-show_entries",
+    "stream=codec_name,width,height", "-of", "json", path]);
+  expect(JSON.parse(probe.stdout).streams).toEqual([
+    { codec_name: "png", width: 8, height: 8 },
+  ]);
 });
 it("initializes a fresh install without a database or media", async () => {
   const dir = await mkdtemp(join(tmpdir(), "cadence-fresh-"));

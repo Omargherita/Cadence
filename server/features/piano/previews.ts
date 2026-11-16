@@ -1,7 +1,6 @@
 import { assertSignalOwned } from "../../runtime-lock.js";
 import { randomUUID } from "node:crypto";
 import { join, dirname } from "node:path";
-import sharp from "sharp";
 import { type Db, immediate, now } from "../../db/index.js";
 import { runProcess } from "../../providers/process.js";
 import { MediaStore, ownedFs, assertMediaRecoverySafe } from "./media-store.js";
@@ -36,10 +35,25 @@ export async function validImage(path: string, pngOnly = false, signal?: AbortSi
       !b.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
     )
       return false;
-    const s = sharp(b, { limitInputPixels: 40_000_000, failOn: "warning" }),
-      m = await s.metadata();
-    if (!m.width || !m.height) return false;
-    await s.raw().toBuffer();
+    const probe = await runProcess(
+      "ffprobe",
+      ["-v", "error", "-select_streams", "v:0", "-show_entries",
+        "format=nb_streams:stream=codec_name,width,height,nb_frames", "-of", "json", path],
+      { timeoutMs: 15000, signal },
+    );
+    const metadata = JSON.parse(probe.stdout);
+    const stream = metadata.streams?.[0];
+    if (Number(metadata.format?.nb_streams) !== 1 || metadata.streams?.length !== 1 ||
+        !stream || !(stream.width > 0) || !(stream.height > 0) ||
+        stream.width * stream.height > 40_000_000 ||
+        !(pngOnly ? ["png"] : ["png", "mjpeg", "webp"]).includes(stream.codec_name) ||
+        Number(stream.nb_frames) > 1)
+      return false;
+    await runProcess(
+      "ffmpeg",
+      ["-v", "error", "-xerror", "-i", path, "-frames:v", "1", "-f", "null", "-"],
+      { timeoutMs: 30000, signal },
+    );
     assertSignalOwned(signal);
     return true;
   } catch {
@@ -299,11 +313,13 @@ export class PreviewService {
             { timeoutMs: 60000, signal: this.signal },
           );
         else {
-          assertSignalOwned(this.signal);
-          const image = await sharp(await this.io.readFile(source), { limitInputPixels: 40_000_000 })
-            .png()
-            .toBuffer();
-          await this.io.writeFile(output, image);
+          if (!(await validImage(source, false, this.signal)))
+            throw new Error("Invalid sheet image");
+          await runProcess(
+            "ffmpeg",
+            ["-v", "error", "-xerror", "-y", "-i", source, "-frames:v", "1", "-c:v", "png", output],
+            { timeoutMs: 60000, signal: this.signal },
+          );
         }
         if (!(await validImage(output, true, this.signal)))
           throw new Error(`Invalid rendered page ${page}`);

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Cadence
+Comment=Planner and piano practice workspace
+Exec=@CADENCE_EXEC@
+Icon=cadence
+Terminal=false
+Categories=Education;Music;
+StartupNotify=true

@@ -1,6 +1,6 @@
 import { isIP } from "node:net";
 import { classifyHttpError, HttpError } from "./errors.js";
-import { randomUUID } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
 import multipart from "@fastify/multipart";
 import fastifyStatic from "@fastify/static";
@@ -32,21 +32,27 @@ export const retiringWorker = `self.addEventListener('install',event=>event.wait
 self.addEventListener('activate',event=>event.waitUntil((async()=>{await Promise.all((await caches.keys()).map(key=>caches.delete(key)));await self.registration.unregister();await self.clients.claim();const clients=await self.clients.matchAll({type:'window',includeUncontrolled:true});await Promise.all(clients.map(client=>client.navigate(client.url)));})()));`;
 const noStore = "no-store, no-cache, must-revalidate";
 const idParam = z.object({ id: z.string().uuid() });
-export async function buildApp(
-  options: {
-    cfg?: Config;
-    env?: NodeJS.ProcessEnv;
-    db?: Db;
-    /** Injected databases still require runtime ownership unless explicitly disabled. */
-    runtimeLock?: boolean;
-    workers?: boolean;
-    probeProviders?: boolean;
-    probeIntervalMs?: number;
-    onLockLost?: () => void;
-  } = {},
-) {
+export interface BuildOptions {
+  cfg?: Config;
+  env?: NodeJS.ProcessEnv;
+  db?: Db;
+  /** Injected databases still require runtime ownership unless explicitly disabled. */
+  runtimeLock?: boolean;
+  workers?: boolean;
+  probeProviders?: boolean;
+  probeIntervalMs?: number;
+  onLockLost?: () => void;
+  desktopToken?: string;
+}
+
+export async function buildApp(options: BuildOptions = {}) {
   const env = loadDesktopRuntimeEnv(options.env);
   const cfg = options.cfg ?? config(env);
+  const desktopToken = options.desktopToken ?? cfg.desktopToken;
+  if (desktopToken !== undefined && desktopToken.length === 0)
+    throw new Error("desktopToken must be non-empty");
+  const expectedBuf = desktopToken === undefined
+    ? undefined : Buffer.from(desktopToken, "utf8");
   validateSqliteBindingPath(cfg.sqliteBindingPath);
   let ownedDb: Db | undefined;
   let initializedApp: FastifyInstance | undefined;
@@ -131,6 +137,15 @@ export async function buildApp(
         return reply.code(400).send({ error: "Malformed path" });
       }
       path = path.replace(/\/+/g, "/");
+      if (expectedBuf && /^\/api(?:\/|$)/i.test(path)) {
+        const token = request.headers["x-cadence-desktop-token"];
+        const tokenBuf = typeof token === "string" ? Buffer.from(token, "utf8") : undefined;
+        if (hasDuplicateHeader(request, "x-cadence-desktop-token") ||
+            !tokenBuf || tokenBuf.length === 0 ||
+            tokenBuf.length !== expectedBuf.length ||
+            !timingSafeEqual(tokenBuf, expectedBuf))
+          return reply.code(401).send({ error: "Unauthorized" });
+      }
       if (
         ["POST", "PUT", "PATCH", "DELETE"].includes(request.method) &&
         /^\/api(?:\/|$)/i.test(path)

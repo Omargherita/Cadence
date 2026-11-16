@@ -13,12 +13,16 @@ afterEach(async () => {
   vi.restoreAllMocks();
   for (const fn of clean.splice(0).reverse()) await fn();
 });
-async function fixture(env: NodeJS.ProcessEnv = {}, portOverride?: number) {
+async function fixture(
+  env: NodeJS.ProcessEnv = {},
+  portOverride?: number,
+  options: { desktopToken?: string; cfgDesktopToken?: string } = {},
+) {
   const dir = await mkdtemp(join(tmpdir(), "cadence-security-"));
   clean.push(() => rm(dir, { recursive: true, force: true }));
-  const cfg = config({ CADENCE_DATA_DIR: dir, ...env });
+  const cfg = config({ CADENCE_DATA_DIR: dir, ...env }, { desktopToken: options.cfgDesktopToken });
   if (portOverride !== undefined) cfg.port = portOverride;
-  const system = await buildApp({ cfg, workers: false, probeProviders: false });
+  const system = await buildApp({ cfg, desktopToken: options.desktopToken, workers: false, probeProviders: false });
   clean.push(() => system.app.close());
   return system;
 }
@@ -186,6 +190,101 @@ describe("HTTP trust", () => {
       expect((await app.inject({ method: "POST", url: "/api/v2/tasks", headers: { ...version, ...extra }, payload: { title: "accepted" } })).statusCode, JSON.stringify(extra)).toBe(201);
     expect((await app.inject({ method: "POST", url: "/api/v2/tasks", headers: { ...version, host: "localhost", origin: "http://localhost:5006" }, payload: { title: "wrong port" } })).statusCode).toBe(403);
     expect((await app.inject({ method: "GET", url: "/api/v2/health", headers: { origin: "null", "sec-fetch-site": "cross-site" } })).statusCode).toBe(200);
+  });
+});
+
+describe("desktop token authentication", () => {
+  const desktopToken = "desktop-secret-token";
+  const authenticated = { "x-cadence-desktop-token": desktopToken };
+
+  it("rejects missing, invalid and duplicate tokens on all normalized API paths before retirement or parsing", async () => {
+    const { app, db } = await fixture({}, undefined, { desktopToken });
+    const invalidTokens = [
+      undefined, "", "short", `${desktopToken}-long`, "x".repeat(desktopToken.length),
+      // Same JS character count, different UTF-8 byte count.
+      "é".repeat(desktopToken.length),
+      [desktopToken, desktopToken],
+    ];
+    for (const url of ["/api/v2/health", "/api/v2/tasks", "/api/legacy", "/api/v2/%74asks", "/API/v2/tasks", "/api//v2/tasks", "/api%2fv2/tasks", "/api"]) {
+      for (const method of ["GET", "POST"] as const) {
+        for (const token of invalidTokens) {
+          const response = await app.inject({
+            method, url,
+            headers: { ...version, ...(token === undefined ? {} : { "x-cadence-desktop-token": token }) },
+          });
+          expect(response.statusCode, `${method} ${url} token=${JSON.stringify(token)}`).toBe(401);
+          expect(response.json()).toEqual({ error: "Unauthorized" });
+        }
+      }
+    }
+    // Authentication precedes both retirement and body parsing.
+    for (const headers of [{}, authenticated]) {
+      const response = await app.inject({
+        method: "POST", url: "/api/v2/tasks",
+        headers: { ...headers, "content-type": "application/json" }, payload: "invalid JSON",
+      });
+      expect(response.statusCode).toBe("x-cadence-desktop-token" in headers ? 410 : 401);
+    }
+    expect(db.prepare("SELECT COUNT(*) n FROM tasks").get()).toEqual({ n: 0 });
+    expect(db.prepare("SELECT COUNT(*) n FROM task_events").get()).toEqual({ n: 0 });
+    expect((await app.inject("/")).statusCode).toBe(200);
+    expect((await app.inject("/apiary")).statusCode).not.toBe(401);
+  });
+
+  it("keeps host, fetch metadata, origin and malformed-path checks before token authentication", async () => {
+    const { app } = await fixture({}, undefined, { desktopToken });
+    for (const headers of [
+      { host: "evil.com" }, { "sec-fetch-site": "cross-site" }, { origin: "http://evil.com" },
+    ]) {
+      expect((await app.inject({ method: "POST", url: "/api/v2/tasks", headers })).statusCode).toBe(403);
+    }
+    expect((await app.inject("/api/v2/%ZZ")).statusCode).toBe(400);
+  });
+
+  it("honors cfg.desktopToken and explicit token overrides", async () => {
+    const configured = await fixture({}, undefined, { cfgDesktopToken: desktopToken });
+    expect((await configured.app.inject("/api/v2/health")).statusCode).toBe(401);
+    expect((await configured.app.inject({ url: "/api/v2/health", headers: authenticated })).statusCode).toBe(200);
+    const overridden = await fixture({}, undefined, { cfgDesktopToken: "old-token", desktopToken });
+    expect((await overridden.app.inject({ url: "/api/v2/health", headers: { "x-cadence-desktop-token": "old-token" } })).statusCode).toBe(401);
+    expect((await overridden.app.inject({ url: "/api/v2/health", headers: authenticated })).statusCode).toBe(200);
+  });
+
+  it("rejects empty configured or explicit tokens at startup", async () => {
+    await expect(fixture({}, undefined, { desktopToken: "" })).rejects.toThrow("desktopToken must be non-empty");
+    await expect(fixture({}, undefined, { cfgDesktopToken: "" })).rejects.toThrow("desktopToken must be non-empty");
+    await expect(fixture({}, undefined, { cfgDesktopToken: desktopToken, desktopToken: "" })).rejects.toThrow("desktopToken must be non-empty");
+  });
+
+  it("accepts authenticated desktop reads and writes on an ephemeral port and rejects duplicate wire headers", async () => {
+    const { app } = await fixture({}, 0, { desktopToken });
+    await app.listen({ host: "127.0.0.1", port: 0 });
+    const address = app.server.address();
+    if (!address || typeof address === "string") throw new Error("Missing listening address");
+    const base = `http://127.0.0.1:${address.port}`;
+    const health = await fetch(`${base}/api/v2/health`, { headers: authenticated });
+    expect(health.status).toBe(200);
+    expect(await health.json()).toEqual({ ok: true, version: 2 });
+    const created = await fetch(`${base}/api/v2/tasks`, {
+      method: "POST",
+      headers: { ...authenticated, ...version, origin: base, "sec-fetch-site": "same-origin", "content-type": "application/json" },
+      body: JSON.stringify({ title: "desktop task" }),
+    });
+    expect(created.status).toBe(201);
+    const task = await created.json();
+    const tasks = await fetch(`${base}/api/v2/tasks`, { headers: authenticated });
+    expect(tasks.status).toBe(200);
+    expect(await tasks.json()).toEqual([task]);
+    const status = await new Promise<number>((resolve, reject) => {
+      const socket = createConnection({ host: "127.0.0.1", port: address.port }, () => {
+        socket.write(`GET /api/v2/health HTTP/1.1\r\nHost: 127.0.0.1:${address.port}\r\nX-Cadence-Desktop-Token: ${desktopToken}\r\nx-cadence-desktop-token: ${desktopToken}\r\nConnection: close\r\n\r\n`);
+      });
+      let response = "";
+      socket.on("data", (chunk) => { response += chunk.toString(); });
+      socket.on("error", reject);
+      socket.on("end", () => resolve(Number(response.split(" ")[1])));
+    });
+    expect(status).toBe(401);
   });
 });
 

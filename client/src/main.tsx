@@ -7,6 +7,7 @@ import {
   exportLegacyQueue,
   type LegacyQueue,
 } from "./legacyRecovery";
+import { registerRetirementWorker } from "./runtime";
 import "./style.css";
 function App() {
   const [tab, setTab] = useState("planner"),
@@ -20,18 +21,10 @@ function App() {
           "Legacy offline queue could not be inspected. Reload to try again.",
         ),
       );
-    // Update any old registration; registering the retirement worker also covers older script URLs.
-    if ("serviceWorker" in navigator)
-      navigator.serviceWorker
-        .getRegistrations()
-        .then(async (registrations) => {
-          if (registrations.length)
-            await navigator.serviceWorker.register("/sw.js", {
-              scope: "/",
-              updateViaCache: "none",
-            });
-        })
-        .catch(() => {});
+    void registerRetirementWorker(
+      window.cadenceDesktop?.isDesktop,
+      "serviceWorker" in navigator ? navigator.serviceWorker : undefined,
+    );
   }, []);
   return (
     <>

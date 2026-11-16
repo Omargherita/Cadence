@@ -11,6 +11,7 @@ import {
 import { Modal, ErrorMessage, categories } from "./ui";
 import { ScoreViewer } from "./score";
 import { TakePlayer } from "./player";
+import { openCitation, safeCitationUrl } from "./runtime";
 function AddPiece({
   close,
   added,
@@ -225,7 +226,14 @@ function TeacherResult({ result }: { result: Teacher }) {
             .filter((r) => r.verified === verified)
             .map((r) => (
               <article key={r.id}>
-                <a href={r.sourceUrl} target="_blank" rel="noreferrer">
+                <a
+                  href={safeCitationUrl(r.sourceUrl)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(event) => {
+                    void openCitation(event, r.sourceUrl, window.cadenceDesktop);
+                  }}
+                >
                   {r.title}
                 </a>
                 <p>{r.claim}</p>

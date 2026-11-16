@@ -17,6 +17,7 @@ TestResults/
 # Node & Frontend (Vite)
 node_modules/
 dist/
+dist-electron/
 dist-ssr/
 *.local
 .npm

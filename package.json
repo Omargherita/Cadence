@@ -9,12 +9,13 @@
     "client"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit -p tsconfig.json && npm run typecheck -w client",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.electron.json && npm run typecheck -w client",
     "build": "rm -rf dist client/dist && tsc -p tsconfig.server.json && mkdir -p dist/server/data && cp server/data/*.json dist/server/data/ && npm run build -w client",
     "start": "node dist/server/index.js",
     "dev": "NODE_ENV=development tsx server/index.ts",
     "test": "vitest run",
-    "test:e2e": "npm run build -w client && CADENCE_E2E_CLIENT_BUILT=1 playwright test"
+    "test:e2e": "npm run build -w client && CADENCE_E2E_CLIENT_BUILT=1 playwright test",
+    "desktop:compile": "rm -rf dist-electron && tsc -p tsconfig.electron.json && mkdir -p dist-electron/server/data && cp server/data/*.json dist-electron/server/data/"
   },
   "dependencies": {
     "@fastify/multipart": "^9.0.0",
@@ -28,17 +29,21 @@
     "zod": "^4.0.0"
   },
   "devDependencies": {
+    "@playwright/test": "^1.56.0",
     "@types/better-sqlite3": "^7.6.0",
     "@types/luxon": "^3.0.0",
     "@types/node": "^24.0.0",
+    "electron": "45.3.3",
+    "electron-builder": "26.18.0",
     "tsx": "^4.0.0",
     "typescript": "^5.9.0",
-    "vitest": "^5.1.0",
-    "@playwright/test": "^1.56.0"
+    "vitest": "^5.1.0"
   },
   "allowScripts": {
     "better-sqlite3@12.11.1": true,
     "esbuild@0.28.2": true,
-    "sharp@0.35.5": true
-  }
+    "sharp@0.35.5": true,
+    "electron@45.3.3": true
+  },
+  "main": "dist-electron/electron/main.js"
 }

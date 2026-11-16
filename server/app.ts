@@ -10,7 +10,7 @@ import { join, extname } from "node:path";
 import { z } from "zod";
 import { DateTime } from "luxon";
 import { passageSchema, categories } from "../shared/types.js";
-import { config, type Config } from "./config.js";
+import { config, validateSqliteBindingPath, type Config } from "./config.js";
 import { openDb, type Db } from "./db/index.js";
 import { acquireRuntimeLock, assertSignalOwned, RuntimeLockError } from "./runtime-lock.js";
 import { createProviders } from "./providers/index.js";
@@ -45,6 +45,7 @@ export async function buildApp(
   } = {},
 ) {
   const cfg = options.cfg ?? config();
+  validateSqliteBindingPath(cfg.sqliteBindingPath);
   let ownedDb: Db | undefined;
   let initializedApp: FastifyInstance | undefined;
   let lockLost = false;
@@ -88,7 +89,10 @@ export async function buildApp(
     if (!options.db && !existsSync(dbPath))
       await assertMediaRecoverySafe(cfg.dataDir, undefined, lock?.signal);
     if (lockLost) throw new RuntimeLockError("Runtime lock lost during startup");
-    const db = options.db ?? (ownedDb = openDb(dbPath));
+    const db = options.db ?? (ownedDb = openDb(
+      dbPath,
+      cfg.sqliteBindingPath ? { nativeBinding: cfg.sqliteBindingPath } : undefined,
+    ));
     const assertOwned = () => {
       assertSignalOwned(lock?.signal);
       if (lockLost || (lock && !lock.held))

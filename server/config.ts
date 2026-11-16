@@ -1,6 +1,16 @@
 import { resolve, isAbsolute } from "node:path";
 import { homedir } from "node:os";
-export function config(env: NodeJS.ProcessEnv = process.env) {
+export function validateSqliteBindingPath(path: string | undefined): void {
+  if (path !== undefined &&
+      (typeof path !== "string" || !path.trim() || !isAbsolute(path) || path.includes("~")))
+    throw new Error("sqliteBindingPath must be an absolute non-empty path with no ~");
+}
+
+export function config(
+  env: NodeJS.ProcessEnv = process.env,
+  overrides: { sqliteBindingPath?: string } = {},
+) {
+  validateSqliteBindingPath(overrides.sqliteBindingPath);
   const dataDir =
     env.CADENCE_DATA_DIR ?? resolve(homedir(), ".local/share/cadence/v2");
   const python =
@@ -13,6 +23,7 @@ export function config(env: NodeJS.ProcessEnv = process.env) {
   )
     throw new Error("Runtime paths must be absolute");
   return {
+    ...overrides,
     dataDir,
     python,
     tz: env.CADENCE_TZ ?? "Asia/Amman",

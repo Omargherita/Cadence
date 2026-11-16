@@ -1,15 +1,26 @@
 import Database from "better-sqlite3";
-import { mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { lstatSync, mkdirSync } from "node:fs";
+import { dirname, isAbsolute } from "node:path";
 import { migrations } from "./migrations.js";
 export type Db = Database.Database;
 /**
  * Low-level opener for fixtures and tools. Runtime callers must acquire the
  * data-directory lock before opening/migrating; buildApp owns that lifecycle.
  */
-export function openDb(path: string): Db {
+export function openDb(path: string, options?: { nativeBinding?: string }): Db {
+  const nativeBinding = options?.nativeBinding;
+  if (nativeBinding !== undefined) {
+    if (typeof nativeBinding !== "string" || !nativeBinding.trim() ||
+        !isAbsolute(nativeBinding) || nativeBinding.includes("~"))
+      throw new Error("nativeBinding must be an absolute non-empty path with no ~");
+    const stat = lstatSync(nativeBinding, { throwIfNoEntry: false });
+    if (!stat || stat.isSymbolicLink() || !stat.isFile())
+      throw new Error("nativeBinding must be an existing regular non-symlink file");
+  }
   mkdirSync(dirname(path), { recursive: true });
-  const db = new Database(path);
+  const db = nativeBinding === undefined
+    ? new Database(path)
+    : new Database(path, { nativeBinding });
   try {
     db.pragma("journal_mode = WAL");
     db.pragma("foreign_keys = ON");

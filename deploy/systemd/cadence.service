@@ -14,6 +14,16 @@ Environment=CADENCE_PYTHON_BIN=/home/omar/.local/share/cadence/v2/analyzer-venv/
 Environment=CADENCE_TZ=Asia/Amman
 Environment=CADENCE_HOST=127.0.0.1
 Environment=CADENCE_PORT=5006
+# SQL Server defaults (set CADENCE_DB_PASSWORD and any overrides in ~/.config/cadence/v2.env)
+# For local dev with a self-signed SQL Server certificate, set CADENCE_DB_TRUST_SERVER_CERTIFICATE=true in v2.env.
+Environment=CADENCE_DB_SERVER=127.0.0.1
+Environment=CADENCE_DB_PORT=1433
+Environment=CADENCE_DB_DATABASE=cadence
+Environment=CADENCE_DB_USER=cadence
+Environment=CADENCE_DB_ENCRYPT=true
+Environment=CADENCE_DB_TRUST_SERVER_CERTIFICATE=false
+Environment=CADENCE_DB_CONNECTION_TIMEOUT_MS=15000
+Environment=CADENCE_DB_REQUEST_TIMEOUT_MS=30000
 EnvironmentFile=-/home/omar/.config/cadence/v2.env
 Restart=on-failure
 RestartSec=5

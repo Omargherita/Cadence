@@ -135,3 +135,124 @@ else console.log('{"ok":true}');
     expect(call.env.CADENCE_OPENCODE_BIN).toBe("file-only-opencode");
   }
 });
+
+it("supplies non-throwing SQL Server defaults with secure TLS when CADENCE_DB_* are omitted", async () => {
+  const { env } = await fixture();
+  expect(config(env).db).toEqual({
+    server: "127.0.0.1",
+    port: 1433,
+    database: "cadence",
+    user: "cadence",
+    password: "",
+    encrypt: true,
+    trustServerCertificate: false,
+    connectionTimeoutMs: 15000,
+    requestTimeoutMs: 30000,
+  });
+  expect(config({ ...env, CADENCE_DB_PASSWORD: "" }).db.password).toBe("");
+});
+
+it("parses CADENCE_DB_* from v2.env, respects process env precedence, and blocks db= injection", async () => {
+  expect(parseDesktopRuntimeEnv(`
+CADENCE_DB_SERVER=db.internal
+CADENCE_DB_PORT=14330
+CADENCE_DB_DATABASE=cadence_prod
+CADENCE_DB_USER=cadence_svc
+CADENCE_DB_PASSWORD=s3cr3t#value
+CADENCE_DB_ENCRYPT=false
+CADENCE_DB_TRUST_SERVER_CERTIFICATE=true
+CADENCE_DB_CONNECTION_TIMEOUT_MS=5000
+CADENCE_DB_REQUEST_TIMEOUT_MS=60000
+db={"server":"evil"}
+`)).toEqual({
+    CADENCE_DB_SERVER: "db.internal",
+    CADENCE_DB_PORT: "14330",
+    CADENCE_DB_DATABASE: "cadence_prod",
+    CADENCE_DB_USER: "cadence_svc",
+    CADENCE_DB_PASSWORD: "s3cr3t#value",
+    CADENCE_DB_ENCRYPT: "false",
+    CADENCE_DB_TRUST_SERVER_CERTIFICATE: "true",
+    CADENCE_DB_CONNECTION_TIMEOUT_MS: "5000",
+    CADENCE_DB_REQUEST_TIMEOUT_MS: "60000",
+  });
+
+  const { env } = await fixture(`
+CADENCE_DB_SERVER=from-file.example
+CADENCE_DB_PORT=1434
+CADENCE_DB_DATABASE=from_file_db
+CADENCE_DB_USER=file_user
+CADENCE_DB_PASSWORD=file_pass
+CADENCE_DB_ENCRYPT=FALSE
+CADENCE_DB_TRUST_SERVER_CERTIFICATE= TRUE 
+CADENCE_DB_CONNECTION_TIMEOUT_MS=10000
+CADENCE_DB_REQUEST_TIMEOUT_MS=45000
+db=injected
+`);
+  expect(loadDesktopRuntimeEnv(env)).not.toHaveProperty("db");
+  expect(config(env).db).toEqual({
+    server: "from-file.example",
+    port: 1434,
+    database: "from_file_db",
+    user: "file_user",
+    password: "file_pass",
+    encrypt: false,
+    trustServerCertificate: true,
+    connectionTimeoutMs: 10000,
+    requestTimeoutMs: 45000,
+  });
+
+  expect(config({
+    ...env,
+    CADENCE_DB_SERVER: "from-process.example",
+    CADENCE_DB_PORT: "2433",
+    CADENCE_DB_ENCRYPT: " True ",
+    CADENCE_DB_TRUST_SERVER_CERTIFICATE: "FALSE",
+    CADENCE_DB_PASSWORD: "",
+  }).db).toEqual({
+    server: "from-process.example",
+    port: 2433,
+    database: "from_file_db",
+    user: "file_user",
+    password: "",
+    encrypt: true,
+    trustServerCertificate: false,
+    connectionTimeoutMs: 10000,
+    requestTimeoutMs: 45000,
+  });
+});
+
+it("strictly validates explicit CADENCE_DB_* values and db overrides", async () => {
+  const { env } = await fixture();
+
+  for (const key of ["CADENCE_DB_SERVER", "CADENCE_DB_DATABASE", "CADENCE_DB_USER"] as const) {
+    for (const bad of ["", "   ", "\t"])
+      expect(() => config({ ...env, [key]: bad })).toThrow(new RegExp(key));
+  }
+
+  for (const bad of ["0", "65536", "-1", "abc", "1.5", "", "   "])
+    expect(() => config({ ...env, CADENCE_DB_PORT: bad })).toThrow(/CADENCE_DB_PORT/);
+
+  for (const key of ["CADENCE_DB_ENCRYPT", "CADENCE_DB_TRUST_SERVER_CERTIFICATE"] as const) {
+    for (const bad of ["yes", "no", "1", "0", "", "   "])
+      expect(() => config({ ...env, [key]: bad })).toThrow(new RegExp(key));
+  }
+
+  for (const key of ["CADENCE_DB_CONNECTION_TIMEOUT_MS", "CADENCE_DB_REQUEST_TIMEOUT_MS"] as const) {
+    for (const bad of ["0", "-1", "1.5", "abc", "", "   "])
+      expect(() => config({ ...env, [key]: bad })).toThrow(new RegExp(key));
+  }
+
+  const baseDb = config(env).db;
+  expect(() => config(env, { db: { ...baseDb, server: "   " } })).toThrow(/db\.server/);
+  expect(() => config(env, { db: { ...baseDb, database: "" } })).toThrow(/db\.database/);
+  expect(() => config(env, { db: { ...baseDb, user: "" } })).toThrow(/db\.user/);
+  expect(() => config(env, { db: { ...baseDb, port: 0 } })).toThrow(/db\.port/);
+  expect(() => config(env, { db: { ...baseDb, port: 65536 } })).toThrow(/db\.port/);
+  expect(() => config(env, { db: { ...baseDb, connectionTimeoutMs: 0 } })).toThrow(/db\.connectionTimeoutMs/);
+  expect(() => config(env, { db: { ...baseDb, requestTimeoutMs: 1.5 } })).toThrow(/db\.requestTimeoutMs/);
+  expect(config(env, { db: { ...baseDb, server: "override.db", port: 1435 } }).db).toMatchObject({
+    server: "override.db",
+    port: 1435,
+  });
+});
+

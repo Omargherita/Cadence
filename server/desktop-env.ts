@@ -5,6 +5,10 @@ import { delimiter, isAbsolute, join } from "node:path";
 const runtimeKeys = new Set([
   "CADENCE_DATA_DIR", "CADENCE_PYTHON_BIN", "CADENCE_TZ",
   "CADENCE_OPENCODE_BIN", "CADENCE_CONFIGURED_PROVIDERS", "PATH",
+  "CADENCE_DB_SERVER", "CADENCE_DB_PORT", "CADENCE_DB_DATABASE",
+  "CADENCE_DB_USER", "CADENCE_DB_PASSWORD", "CADENCE_DB_ENCRYPT",
+  "CADENCE_DB_TRUST_SERVER_CERTIFICATE", "CADENCE_DB_CONNECTION_TIMEOUT_MS",
+  "CADENCE_DB_REQUEST_TIMEOUT_MS",
 ]);
 
 /** EnvironmentFile syntax, without shell expansion. Unknown keys are ignored.

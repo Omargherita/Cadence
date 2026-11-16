@@ -1,4 +1,9 @@
 :root {
+  color-scheme: light;
+  --window-gutter: max(4vw, 20px);
+  --focus-ring: #607f9c;
+  --scrollbar-thumb: #8297aa;
+  --scrollbar-track: #edf1f5;
   font-family: ui-sans-serif, system-ui, sans-serif;
   color: #192b3c;
   background: #edf1f5;
@@ -8,9 +13,53 @@
 }
 * {
   box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+html {
+  scrollbar-gutter: stable;
 }
 body {
   margin: 0;
+  min-width: 0;
+}
+#root {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  min-height: 100dvh;
+  padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px)
+    env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
+}
+/* Keep the document as the main scroll surface, including in short windows. */
+#root > header,
+#root > footer {
+  flex-shrink: 0;
+}
+*::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+*::-webkit-scrollbar-track,
+*::-webkit-scrollbar-corner {
+  background: var(--scrollbar-track);
+}
+*::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border: 2px solid var(--scrollbar-track);
+  border-radius: 8px;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: #607f9c;
+}
+/* Chrome does not select on repeated clicks; musical and written content does. */
+button:not(.piece),
+.app-header .brand,
+.drag-handle {
+  user-select: none;
+}
+.piece {
+  user-select: text;
 }
 button,
 input,
@@ -47,13 +96,14 @@ button[aria-current="page"] {
   background: #243c57;
   color: white;
 }
-button:focus-visible,
-a:focus-visible,
-input:focus-visible,
-select:focus-visible,
-textarea:focus-visible {
-  outline: 3px solid #607f9c;
+:focus-visible {
+  outline: 3px solid var(--focus-ring);
   outline-offset: 3px;
+}
+/* These controls meet a clipped container edge; keep their ring inside it. */
+.day-strip button:focus-visible,
+.piece:focus-visible {
+  outline-offset: -4px;
 }
 a {
   color: #285578;
@@ -117,7 +167,7 @@ small,
   align-items: center;
   gap: 3rem;
   background: #fff;
-  padding: 1.3rem max(4vw, 20px);
+  padding: 1.3rem var(--window-gutter);
   border-bottom: 1px solid #cbd5df;
 }
 .brand {
@@ -149,13 +199,17 @@ small,
   font-size: 0.8rem;
 }
 main {
+  flex: 1;
+  width: 100%;
+  min-width: 0;
   max-width: 1480px;
-  padding: 2.7rem 4vw 5rem;
-  margin: auto;
-  min-height: 80vh;
+  padding: 2.7rem var(--window-gutter) 5rem;
+  margin: 0 auto;
+  min-height: 0;
 }
-footer {
-  padding: 1.5rem 4vw;
+#root > footer {
+  padding: 1rem var(--window-gutter);
+  background: #faf9f6;
   color: #52677b;
   font-size: 0.85rem;
   border-top: 1px solid #cbd5df;
@@ -351,12 +405,23 @@ footer {
   font-size: 0.75rem;
   border-radius: 20px;
   padding: 0.2rem 0.65rem;
+  border: 1px solid #c5d2dd;
+  vertical-align: middle;
+  font-variant-numeric: tabular-nums;
   line-height: 1.5;
 }
 .badge {
+  border-color: #aecdbf;
   background: #dbece5;
   color: #225c46;
   margin-left: 0.4rem;
+}
+p[role="status"]:not(:empty) {
+  padding: 0.6rem 0.85rem;
+  border-left: 3px solid #607f9c;
+  background: #e3ebf2;
+  color: #29435d;
+  overflow-wrap: anywhere;
 }
 .recovery {
   display: flex;
@@ -369,7 +434,7 @@ footer {
 }
 .recovery div {
   flex: 1;
-  min-width: 250px;
+  min-width: min(250px, 100%);
 }
 .recovery p {
   font-size: 0.85rem;
@@ -469,6 +534,7 @@ footer {
 }
 .score-surface {
   overflow: auto;
+  overscroll-behavior: contain;
   max-height: 850px;
   margin-top: 1rem;
   min-height: 200px;
@@ -603,7 +669,10 @@ dialog {
   color: #192b3c;
   width: min(540px, calc(100% - 32px));
   max-height: 90vh;
+  max-height: calc(100dvh - 32px);
   overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
   box-shadow: 0 15px 90px #192b3c35;
 }
 dialog.wide {
@@ -634,6 +703,9 @@ dialog::backdrop {
   border: 0;
 }
 @media (max-width: 800px) {
+  :root {
+    --window-gutter: 1rem;
+  }
   .app-header {
     gap: 1rem;
     flex-wrap: wrap;

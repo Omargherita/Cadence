@@ -14,12 +14,67 @@ import {
 } from "../server/features/reports/calendar.js";
 import { ReportService } from "../server/features/reports/service.js";
 import { CliProvider } from "../server/providers/index.js";
+import * as processRunner from "../server/providers/process.js";
 const clean: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
   vi.useRealTimers();
   for (const fn of clean.splice(0).reverse()) await fn();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
+});
+
+it.each([
+  { name: "callback", notify: () => {} },
+  { name: "async callback", notify: async () => {} },
+  { name: "throwing callback", notify: () => { throw new Error("Notification unavailable"); } },
+  { name: "rejecting callback", notify: async () => { throw new Error("Notification unavailable"); } },
+  { name: "unexpected callback error", notify: () => { throw "Notification unavailable"; } },
+  { name: "invalid thenable callback", notify: () => ({ get then() { throw new Error("Invalid thenable"); } }) },
+  { name: "notify-send fallback", notify: undefined },
+  { name: "failed notify-send fallback", notify: undefined, fallbackFails: true },
+])("delivers report-ready notifications best-effort with $name", async ({ notify, fallbackFails }) => {
+  const f = await fixture();
+  clean.push(f.close);
+  const runProcess = vi.spyOn(processRunner, "runProcess");
+  if (fallbackFails) runProcess.mockRejectedValue(new Error("notify-send unavailable"));
+  else runProcess.mockResolvedValue({ stdout: "", stderr: "" });
+  const onReportReady = notify === undefined ? undefined : vi.fn(notify);
+  const built = await buildApp({
+    db: f.db,
+    cfg: config({ CADENCE_DATA_DIR: f.dir }),
+    workers: false,
+    probeProviders: false,
+    onReportReady,
+  });
+  clean.push(() => built.app.close());
+  const provider = built.providers[0]!;
+  provider.readiness = { installed: true, configured: true, capable: true, lastRun: null };
+  provider.run = vi.fn().mockResolvedValue({
+    summary: "Ready", completed: [], concerns: [], nextWeek: [],
+  });
+  const id = built.reports.enqueue("2026-11-07", "scheduled")!;
+  if (onReportReady) expect(onReportReady).not.toHaveBeenCalled();
+  expect(runProcess).not.toHaveBeenCalled();
+  await expect(built.reports.tick()).resolves.toBeUndefined();
+  // A completed report must not be regenerated or notified a second time.
+  await built.reports.tick();
+  expect(f.db.prepare(
+    "SELECT status,attempts,error,read_at FROM weekly_reports WHERE id=?",
+  ).get(id)).toEqual({ status: "succeeded", attempts: 1, error: null, read_at: null });
+  const inbox = built.reports.inbox() as { id: string; result_json: string }[];
+  expect(inbox).toHaveLength(1);
+  expect(inbox[0]!.id).toBe(id);
+  expect(JSON.parse(inbox[0]!.result_json).synthesis.summaries[0].text).toBe("Ready");
+  expect(built.reports.read(id)).toBe(1);
+  if (onReportReady) {
+    expect(onReportReady).toHaveBeenCalledExactlyOnceWith(id);
+    expect(runProcess).not.toHaveBeenCalled();
+  } else {
+    expect(runProcess).toHaveBeenCalledExactlyOnceWith(
+      "notify-send", ["Cadence", "Your weekly report is ready"],
+      { timeoutMs: 5000, signal: expect.any(AbortSignal) },
+    );
+  }
 });
 it("reconstructs offline weeks from event snapshots and respects Friday 24:00 Amman", async () => {
   const f = await fixture();
@@ -81,7 +136,8 @@ it("renews at 30 seconds and fences stale completion after reclaim", async () =>
         finish = resolve;
       }),
   ) as any;
-  const service = new ReportService(f.db, [p], "Asia/Amman"),
+  const onReportReady = vi.fn();
+  const service = new ReportService(f.db, [p], "Asia/Amman", undefined, onReportReady),
     id = service.enqueue("2026-11-07", "manual")!;
   const work = service.tick();
   const first = f.db
@@ -121,6 +177,7 @@ it("renews at 30 seconds and fences stale completion after reclaim", async () =>
     claim_token: next.claim_token,
     result_json: null,
   });
+  expect(onReportReady).not.toHaveBeenCalled();
 });
 it("freezes planned baseline at Saturday exactly and synthesizes provider attribution with exact breakdown", async () => {
   const f = await fixture();
@@ -225,7 +282,8 @@ it("fails permanently on the third report attempt", async () => {
     installed: true, configured: true, capable: true, lastRun: null,
   };
   provider.run = vi.fn().mockRejectedValue(new Error("Provider failed"));
-  const service = new ReportService(f.db, [provider], "Asia/Amman");
+  const onReportReady = vi.fn();
+  const service = new ReportService(f.db, [provider], "Asia/Amman", undefined, onReportReady);
   const id = service.enqueue("2026-11-07", "manual")!;
   for (let attempt = 1; attempt <= 3; attempt++) {
     await service.tick();
@@ -238,6 +296,7 @@ it("fails permanently on the third report attempt", async () => {
   }
   await service.tick();
   expect(provider.run).toHaveBeenCalledTimes(3);
+  expect(onReportReady).not.toHaveBeenCalled();
 });
 it.each(["pending", "running"])("never claims an exhausted %s report", async (status) => {
   const f = await fixture();

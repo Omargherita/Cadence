@@ -25,6 +25,7 @@ export class ReportService {
     private providers: CliProvider[],
     private tz: string,
     private signal?: AbortSignal,
+    private onReportReady?: (reportId: string) => void,
   ) {}
   private get db() {
     assertSignalOwned(this.signal);
@@ -210,12 +211,20 @@ export class ReportService {
           row.claim_token,
           now(),
         );
-      if (written.changes)
-        void runProcess(
-          "notify-send",
-          ["Cadence", "Your weekly report is ready"],
-          { timeoutMs: 5000, signal: this.signal },
-        ).catch(() => {});
+      if (written.changes) {
+        try {
+          if (this.onReportReady)
+            void Promise.resolve(this.onReportReady(row.id)).catch(() => {});
+          else
+            void runProcess(
+              "notify-send",
+              ["Cadence", "Your weekly report is ready"],
+              { timeoutMs: 5000, signal: this.signal },
+            ).catch(() => {});
+        } catch {
+          // Notifications are best-effort, including synchronous callback errors.
+        }
+      }
     } catch (e) {
       if (this.signal?.aborted) throw e;
       this.db

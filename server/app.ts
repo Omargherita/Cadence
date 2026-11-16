@@ -42,6 +42,7 @@ export interface BuildOptions {
   probeProviders?: boolean;
   probeIntervalMs?: number;
   onLockLost?: () => void;
+  onReportReady?: (reportId: string) => void;
   desktopToken?: string;
 }
 
@@ -187,7 +188,7 @@ export async function buildApp(options: BuildOptions = {}) {
     const providers = createProviders(env);
     if (options.probeProviders !== false)
       await Promise.all(providers.map((p) => p.probe(lock?.signal)));
-    const reports = new ReportService(db, providers, cfg.tz, lock?.signal),
+    const reports = new ReportService(db, providers, cfg.tz, lock?.signal, options.onReportReady),
       piano = new PianoService(db, media, previews, lock?.signal),
       takes = new TakeService(db, media, lock?.signal),
       teacher = new TeacherService(db, media, previews, providers, lock?.signal);

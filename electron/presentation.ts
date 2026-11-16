@@ -11,6 +11,7 @@ export function desktopPaths(appRoot: string, resources: string, packaged: boole
     analyzer: resolve(packaged ? resources : appRoot, "analyzer/analyze.py"),
     sqliteBindingPath: resolve(packaged ? resources : resolve(appRoot, "dist-electron"), "native/better_sqlite3.node"),
     clientDir: resolve(appRoot, "client/dist"),
+    icon: resolve(appRoot, "dist-electron/cadence-256.png"),
   };
 }
 

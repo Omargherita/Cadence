@@ -34,8 +34,9 @@ else {
     const areas = [primary, ...screen.getAllDisplays().filter(display => display.id !== primary.id)].map(display => display.workArea);
     const bounds = clampWindowState(saved, areas);
     const appRoot = desktopAppRoot(import.meta.url, app.getAppPath(), app.isPackaged);
+    const paths = desktopPaths(appRoot, process.resourcesPath, app.isPackaged);
     const window = mainWindow = new BrowserWindow({
-      ...bounds, show: false, title: "Cadence", backgroundColor: "#edf1f5",
+      ...bounds, show: false, title: "Cadence", backgroundColor: "#edf1f5", icon: paths.icon,
       webPreferences: { ...secureWebPreferences(appRoot),
         additionalArguments: [`--cadence-app-version=${app.getVersion()}`] },
     });
@@ -56,7 +57,6 @@ else {
     window.on("close", persist);
     const security = createDesktopSecurity({ mainWindow: window, recoveryDocumentUrl, app, shell });
     security.installGuards();
-    const paths = desktopPaths(appRoot, process.resourcesPath, app.isPackaged);
     const lifecycle = createDesktopLifecycle({
       security, app, window,
       loadApp: url => window.loadURL(url),

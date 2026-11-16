@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
-import { readFileSync } from "node:fs";
+import { accessSync, constants, readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { createDesktopLifecycle, type StartOptions } from "../electron/lifecycle.js";
@@ -32,8 +32,15 @@ describe("desktop presentation", () => {
   it("resolves direct launch and builder resources", () => {
     expect(desktopAppRoot("file:///repo/dist-electron/electron/main.js", "/repo/dist-electron/electron", false)).toBe("/repo");
     expect(desktopAppRoot("file:///resources/app.asar/dist-electron/electron/main.js", "/resources/app.asar", true)).toBe("/resources/app.asar");
-    expect(desktopPaths("/repo", "/electron", false)).toEqual({ analyzer: "/repo/analyzer/analyze.py", sqliteBindingPath: "/repo/dist-electron/native/better_sqlite3.node", clientDir: "/repo/client/dist" });
-    expect(desktopPaths("/resources/app.asar", "/resources", true)).toEqual({ analyzer: "/resources/analyzer/analyze.py", sqliteBindingPath: "/resources/native/better_sqlite3.node", clientDir: "/resources/app.asar/client/dist" });
+    expect(desktopPaths("/repo", "/electron", false)).toEqual({ analyzer: "/repo/analyzer/analyze.py", sqliteBindingPath: "/repo/dist-electron/native/better_sqlite3.node", clientDir: "/repo/client/dist", icon: "/repo/dist-electron/cadence-256.png" });
+    expect(desktopPaths("/resources/app.asar", "/resources", true)).toEqual({ analyzer: "/resources/analyzer/analyze.py", sqliteBindingPath: "/resources/native/better_sqlite3.node", clientDir: "/resources/app.asar/client/dist", icon: "/resources/app.asar/dist-electron/cadence-256.png" });
+  });
+  it("ships a readable runtime PNG source without requiring a desktop build", () => {
+    const icon = new URL("../deploy/desktop/cadence-256.png", import.meta.url);
+    accessSync(icon, constants.R_OK);
+    const png = readFileSync(icon);
+    expect(png.subarray(0, 8).toString("hex")).toBe("89504e470d0a1a0a");
+    expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([256, 256]);
   });
   it.each(["error", "lock_lost"] as const)("presents %s and Retry loads a fresh origin", async failure => {
     let loseLock!: () => void;

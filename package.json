@@ -15,7 +15,7 @@
     "dev": "NODE_ENV=development tsx server/index.ts",
     "test": "vitest run",
     "test:e2e": "npm run build -w client && CADENCE_E2E_CLIENT_BUILT=1 playwright test",
-    "desktop:compile": "rm -rf dist-electron && tsc -p tsconfig.electron.json && mkdir -p dist-electron/server/data && cp server/data/*.json dist-electron/server/data/",
+    "desktop:compile": "rm -rf dist-electron && tsc -p tsconfig.electron.json && mkdir -p dist-electron/server/data && cp server/data/*.json dist-electron/server/data/ && cp deploy/desktop/cadence-256.png dist-electron/cadence-256.png",
     "desktop:build": "npm run build && npm run desktop:compile && node scripts/build-electron-native.mjs"
   },
   "dependencies": {

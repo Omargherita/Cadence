@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 64 64" role="img" aria-labelledby="title description">
+  <title id="title">Cadence</title>
+  <desc id="description">An ivory engraved C and a brass musical closing double bar on slate-indigo.</desc>
+  <rect width="64" height="64" rx="12" fill="#243c57"/>
+  <path d="M40 12H24L12 24V40L24 52H40V44H28L20 36V28L28 20H40Z" fill="#f6f0e4"/>
+  <path d="M44 12H46V52H44ZM50 12H54V52H50Z" fill="#c8a66a"/>
+</svg>

@@ -1,3 +1,4 @@
+import { assertSignalOwned } from "../runtime-lock.js";
 import type { Db } from "./client.js";
 
 export interface MssqlMigration {
@@ -228,9 +229,18 @@ IF NOT EXISTS (SELECT 1 FROM dbo.restore_state WHERE id = 1)
   },
 ];
 
-export async function runMigrations(db: Db): Promise<void> {
-  await db.transaction(async (tx) => {
-    const lockResult = await tx.queryOne<{ rc: number }>(`
+export async function runMigrations(
+  db: Db,
+  options?: { signal?: AbortSignal },
+): Promise<void> {
+  const signal = options?.signal;
+  assertSignalOwned(signal);
+  const fence = signal ? { signal } : undefined;
+
+  await db.transaction(
+    async (tx) => {
+      const lockResult = await tx.queryOne<{ rc: number }>(
+        `
 DECLARE @rc INT;
 EXEC @rc = sp_getapplock
   @Resource = N'cadence_schema_migrations',
@@ -238,35 +248,49 @@ EXEC @rc = sp_getapplock
   @LockOwner = N'Transaction',
   @LockTimeout = 30000;
 SELECT @rc AS rc;
-`);
-    if (!lockResult || typeof lockResult.rc !== "number" || lockResult.rc < 0) {
-      throw new Error(
-        `Could not acquire schema migration lock (sp_getapplock rc=${String(lockResult?.rc)})`,
+`,
+        [],
+        fence,
       );
-    }
+      if (!lockResult || typeof lockResult.rc !== "number" || lockResult.rc < 0) {
+        throw new Error(
+          `Could not acquire schema migration lock (sp_getapplock rc=${String(lockResult?.rc)})`,
+        );
+      }
 
-    await tx.execute(`
+      await tx.execute(
+        `
 IF OBJECT_ID(N'dbo.schema_migrations', N'U') IS NULL
   CREATE TABLE dbo.schema_migrations (
     version INT NOT NULL PRIMARY KEY,
     applied_at NVARCHAR(64) NOT NULL
   );
-`);
-
-    const appliedRows = await tx.query<{ version: number }>(
-      "SELECT version FROM dbo.schema_migrations ORDER BY version;",
-    );
-    const applied = new Set(appliedRows.map((row) => row.version));
-
-    for (const migration of migrations) {
-      if (applied.has(migration.version)) continue;
-      for (const batch of migration.batches) {
-        await tx.execute(batch);
-      }
-      await tx.execute(
-        "INSERT INTO dbo.schema_migrations (version, applied_at) VALUES (@p0, @p1);",
-        [migration.version, new Date().toISOString()],
+`,
+        [],
+        fence,
       );
-    }
-  });
+
+      const appliedRows = await tx.query<{ version: number }>(
+        "SELECT version FROM dbo.schema_migrations ORDER BY version;",
+        [],
+        fence,
+      );
+      const applied = new Set(appliedRows.map((row) => row.version));
+
+      for (const migration of migrations) {
+        if (applied.has(migration.version)) continue;
+        for (const batch of migration.batches) {
+          assertSignalOwned(signal);
+          await tx.execute(batch, [], fence);
+        }
+        assertSignalOwned(signal);
+        await tx.execute(
+          "INSERT INTO dbo.schema_migrations (version, applied_at) VALUES (@p0, @p1);",
+          [migration.version, new Date().toISOString()],
+          fence,
+        );
+      }
+    },
+    fence,
+  );
 }

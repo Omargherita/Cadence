@@ -6,8 +6,8 @@ import { join, dirname } from "node:path";
 import { z } from "zod";
 import { runProcess, ProcessError } from "./process.js";
 
-function openCodeEnv(configFile?: string): NodeJS.ProcessEnv {
-  const env = { ...process.env };
+function openCodeEnv(baseEnv: NodeJS.ProcessEnv, configFile?: string): NodeJS.ProcessEnv {
+  const env = { ...baseEnv };
   for (const key of [
     "OPENCODE_CONFIG",
     "OPENCODE_CONFIG_CONTENT",
@@ -39,6 +39,7 @@ export class CliProvider {
   constructor(
     public name: ProviderName,
     public command: string,
+    private env: NodeJS.ProcessEnv = process.env,
   ) {}
   private inFlightProbe?: Promise<Readiness>;
   probe(signal?: AbortSignal): Promise<Readiness> {
@@ -66,7 +67,7 @@ export class CliProvider {
         {
           timeoutMs: 10000,
           signal,
-          env: this.name === "opencode" ? openCodeEnv() : undefined,
+          env: this.name === "opencode" ? openCodeEnv(this.env) : this.env,
         },
       );
       next.installed = true;
@@ -99,7 +100,7 @@ export class CliProvider {
       next.error = String(e);
     }
     assertSignalOwned(signal);
-    const explicit = process.env.CADENCE_CONFIGURED_PROVIDERS;
+    const explicit = this.env.CADENCE_CONFIGURED_PROVIDERS;
     next.configured =
       explicit !== undefined
         ? explicit
@@ -118,6 +119,7 @@ export class CliProvider {
         await runProcess(this.command, ["login", "status"], {
           timeoutMs: 10000,
           signal,
+          env: this.env,
         });
         return true;
       }
@@ -125,7 +127,7 @@ export class CliProvider {
         const auth = await runProcess(this.command, ["auth", "list"], {
           timeoutMs: 10000,
           signal,
-          env: openCodeEnv(),
+          env: openCodeEnv(this.env),
         }).catch(() => null);
         const credentials = auth ? auth.stdout + auth.stderr : "";
         if (
@@ -138,7 +140,7 @@ export class CliProvider {
         const models = await runProcess(this.command, ["models"], {
           timeoutMs: 10000,
           signal,
-          env: openCodeEnv(),
+          env: openCodeEnv(this.env),
         });
         return /^[\w.-]+\/[^\s]+$/m.test(models.stdout.trim());
       }
@@ -146,6 +148,7 @@ export class CliProvider {
       const result = await runProcess(this.command, ["models"], {
         timeoutMs: 10000,
         signal,
+        env: this.env,
       });
       return (
         !!result.stdout.trim() &&
@@ -188,7 +191,7 @@ export class CliProvider {
         ...new Set([...readDirs, ...images.map((p) => dirname(p))]),
       ];
       let args: string[];
-      let env: NodeJS.ProcessEnv | undefined;
+      let env: NodeJS.ProcessEnv = this.env;
       if (this.name === "codex")
         args = [
           "exec",
@@ -236,7 +239,7 @@ export class CliProvider {
           }),
           { mode: 0o600 },
         );
-        env = openCodeEnv(configFile);
+        env = openCodeEnv(this.env, configFile);
         args = [
           "run",
           "--standalone",
@@ -304,16 +307,16 @@ function unwrap(raw: any): any {
 }
 export function resolveOpenCode(
   env: NodeJS.ProcessEnv = process.env,
-  home = homedir(),
+  home = env.HOME ?? homedir(),
 ) {
   if (env.CADENCE_OPENCODE_BIN) return env.CADENCE_OPENCODE_BIN;
   const local = join(home, ".opencode/bin/opencode");
   return existsSync(local) ? local : "opencode";
 }
-export const createProviders = () => [
-  new CliProvider("codex", "codex"),
-  new CliProvider("antigravity", "agy"),
-  new CliProvider("opencode", resolveOpenCode()),
+export const createProviders = (env: NodeJS.ProcessEnv = process.env) => [
+  new CliProvider("codex", "codex", env),
+  new CliProvider("antigravity", "agy", env),
+  new CliProvider("opencode", resolveOpenCode(env), env),
 ];
 export async function transientRetry<T>(fn: () => Promise<T>) {
   for (let attempt = 0; ; attempt++) {

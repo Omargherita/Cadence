@@ -1,0 +1,137 @@
+import { afterEach, expect, it, vi } from "vitest";
+import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { z } from "zod";
+import { config, resolvePackageRoot } from "../server/config.js";
+import { loadDesktopRuntimeEnv, parseDesktopRuntimeEnv } from "../server/desktop-env.js";
+import { createProviders } from "../server/providers/index.js";
+import { runProcess } from "../server/providers/process.js";
+import { buildApp } from "../server/app.js";
+const dirs: string[] = [];
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true });
+});
+async function fixture(content = "") {
+  const home = await mkdtemp(join(tmpdir(), "cadence-desktop-config-"));
+  dirs.push(home);
+  const configHome = join(home, "config");
+  await mkdir(join(configHome, "cadence"), { recursive: true });
+  await writeFile(join(configHome, "cadence/v2.env"), content);
+  return { home, env: { HOME: home, XDG_CONFIG_HOME: configHome } };
+}
+it("resolves source and both compiled layouts independently of cwd", async () => {
+  const root = resolvePackageRoot();
+  for (const layout of ["server/config.ts", "dist/server/config.js", "dist-electron/server/config.js"])
+    expect(resolvePackageRoot(pathToFileURL(join(root, layout)).href)).toBe(root);
+  // A separate process avoids mutating the Vitest worker's cwd.
+  const result = await runProcess(process.execPath, ["--import", pathToFileURL(join(root, "node_modules/tsx/dist/loader.mjs")).href,
+    "--input-type=module", "-e", `import {config} from ${JSON.stringify(pathToFileURL(join(root, "server/config.ts")).href)}; console.log(JSON.stringify(config()));`], { cwd: "/tmp" });
+  expect(JSON.parse(result.stdout)).toMatchObject({
+    analyzer: join(root, "analyzer/analyze.py"), clientDir: join(root, "client/dist"),
+  });
+});
+it("parses EnvironmentFile quoting, continuation and literal shell syntax without execution", () => {
+  expect(parseDesktopRuntimeEnv(`
+# comment
+; comment
+CADENCE_TZ=  Europe/London  
+CADENCE_DATA_DIR='/tmp/data with spaces'
+CADENCE_PYTHON_BIN="/tmp/python\\\\bin"
+CADENCE_OPENCODE_BIN=/tmp/open\\ code
+CADENCE_CONFIGURED_PROVIDERS=opencode\\
+,codex
+PATH="/bin:$HOME:$(touch /never-execute)"
+export CADENCE_TZ=ignored
+CADENCE_HOST=0.0.0.0
+CADENCE_PORT=9000
+desktopToken=stolen
+sqliteBindingPath=/bad
+analyzer=/bad
+clientDir=/bad
+UNKNOWN=value
+`)).toEqual({
+    CADENCE_TZ: "Europe/London", CADENCE_DATA_DIR: "/tmp/data with spaces",
+    CADENCE_PYTHON_BIN: "/tmp/python\\bin", CADENCE_OPENCODE_BIN: "/tmp/open code",
+    CADENCE_CONFIGURED_PROVIDERS: "opencode,codex", PATH: "/bin:$HOME:$(touch /never-execute)",
+  });
+  expect(parseDesktopRuntimeEnv("CADENCE_TZ=zone #literal\nCADENCE_CONFIGURED_PROVIDERS=''"))
+    .toEqual({ CADENCE_TZ: "zone #literal", CADENCE_CONFIGURED_PROVIDERS: "" });
+  expect(() => parseDesktopRuntimeEnv('CADENCE_TZ="unterminated')).toThrow(/Unterminated/);
+});
+it("merges explicit environment over file over defaults and protects Main-only overrides", async () => {
+  const { home, env } = await fixture('CADENCE_TZ="UTC"\nCADENCE_DATA_DIR=/tmp/from-file\nPATH=/usr/bin\nCADENCE_HOST=0.0.0.0\nCADENCE_PORT=1234');
+  expect(config(env)).toMatchObject({ dataDir: "/tmp/from-file", python: "/tmp/from-file/analyzer-venv/bin/python", tz: "UTC", host: "127.0.0.1", port: 5006 });
+  expect(config({ ...env, CADENCE_DATA_DIR: "/tmp/from-process", CADENCE_TZ: "Europe/Paris" })).toMatchObject({ dataDir: "/tmp/from-process", tz: "Europe/Paris" });
+  vi.stubEnv("CADENCE_TZ", "Australia/Sydney");
+  vi.stubEnv("XDG_CONFIG_HOME", env.XDG_CONFIG_HOME);
+  expect(config().tz).toBe("Australia/Sydney");
+  expect(config(env, { host: "127.0.0.1", port: 0, desktopToken: "secret", sqliteBindingPath: "/tmp/sqlite.node", analyzer: "/tmp/analyze.py", clientDir: "/tmp/client", dataDir: "/tmp/override", python: "/tmp/python" }))
+    .toMatchObject({ host: "127.0.0.1", port: 0, desktopToken: "secret", dataDir: "/tmp/override", python: "/tmp/python", analyzer: "/tmp/analyze.py", clientDir: "/tmp/client", sqliteBindingPath: "/tmp/sqlite.node" });
+  const merged = loadDesktopRuntimeEnv(env);
+  expect(merged.PATH).toBe(`/usr/bin:${home}/.opencode/bin:${home}/.local/bin`);
+  expect(loadDesktopRuntimeEnv(merged)).toEqual(merged);
+  await rm(join(env.XDG_CONFIG_HOME, "cadence/v2.env"));
+  expect(config(env)).toMatchObject({ dataDir: join(home, ".local/share/cadence/v2"), tz: "Asia/Amman" });
+  expect(env).not.toHaveProperty("PATH");
+});
+it.each(["dataDir", "python", "analyzer", "clientDir", "sqliteBindingPath"] as const)("rejects invalid %s paths", async (key) => {
+  const { env } = await fixture();
+  for (const path of ["relative", "~/somewhere", "/tmp/~invalid", ""])
+    expect(() => config(env, { [key]: path })).toThrow(/absolute/);
+});
+it("loads the default ~/.config path and augments menu PATH without duplicates or empty entries", async () => {
+  const { home, env } = await fixture();
+  await mkdir(join(home, ".config/cadence"), { recursive: true });
+  await writeFile(join(home, ".config/cadence/v2.env"), "CADENCE_TZ=UTC");
+  expect(config({ HOME: home }).tz).toBe("UTC");
+  const merged = loadDesktopRuntimeEnv({ ...env, PATH: `:/bin:/bin:${home}/.local/bin:` });
+  expect(merged.PATH).toBe(`/bin:${home}/.local/bin:${home}/.opencode/bin`);
+});
+it("uses the same data directory as the EnvironmentFile consumed by cadence-backup.service", async () => {
+  const { home, env } = await fixture();
+  const dataDir = join(home, "shared data");
+  await writeFile(join(env.XDG_CONFIG_HOME, "cadence/v2.env"), `CADENCE_DATA_DIR='${dataDir}'`);
+  const merged = loadDesktopRuntimeEnv(env);
+  const service = await readFile(join(resolvePackageRoot(), "deploy/systemd/cadence-backup.service"), "utf8");
+  expect(service).toMatch(/EnvironmentFile=-.*\/cadence\/v2.env/);
+  const result = await runProcess("/bin/bash", [join(resolvePackageRoot(), "scripts/backup-db.sh")], { env: merged });
+  expect(result.stdout).toContain(`No v2 database or durable media at ${config(env).dataDir}; nothing to back up`);
+});
+it("probes and runs executable providers with PATH and provider settings exclusively from v2.env, also through buildApp", async () => {
+  const { home, env } = await fixture();
+  const bin = join(home, "bin"), log = join(home, "calls.jsonl");
+  await mkdir(bin);
+  const shim = `#!${process.execPath}
+const fs = require('fs'), args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({args, env:process.env})+'\\n');
+if (args.includes('--help')) console.log('--format --standalone --file --image --skip-git-repo-check --ephemeral --sandbox --add-dir --output-schema --output-last-message');
+else if (args.includes('-o')) fs.writeFileSync(args[args.indexOf('-o')+1], '{"ok":true}');
+else console.log('{"ok":true}');
+`;
+  for (const name of ["file-only-opencode", "codex"]) await writeFile(join(bin, name), shim, { mode: 0o700 });
+  await writeFile(join(env.XDG_CONFIG_HOME, "cadence/v2.env"), `PATH=${bin}\nCADENCE_OPENCODE_BIN=file-only-opencode\nCADENCE_CONFIGURED_PROVIDERS=opencode,codex\nCADENCE_DATA_DIR=${home}/data`);
+  for (const key of ["PATH", "CADENCE_OPENCODE_BIN", "CADENCE_CONFIGURED_PROVIDERS"]) vi.stubEnv(key, undefined);
+  const merged = loadDesktopRuntimeEnv(env);
+  const providers = createProviders(merged);
+  for (const provider of providers.filter(p => p.name !== "antigravity")) {
+    expect(await provider.probe()).toMatchObject({ installed: true, capable: true, configured: true });
+    expect(await provider.run("test", z.object({ ok: z.boolean() }))).toEqual({ ok: true });
+  }
+  const system = await buildApp({ env, workers: false, probeProviders: false });
+  try {
+    expect(system.db.name).toBe(join(home, "data/db/app.db"));
+    const provider = system.providers.find(p => p.name === "opencode")!;
+    expect(await provider.probe()).toMatchObject({ installed: true, configured: true, capable: true });
+    expect(await provider.run("test", z.object({ ok: z.boolean() }))).toEqual({ ok: true });
+  } finally { await system.app.close(); }
+  const calls = (await readFile(log, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+  expect(calls.length).toBeGreaterThanOrEqual(6);
+  for (const call of calls) {
+    expect(call.env.PATH).toBe(merged.PATH);
+    expect(call.env.CADENCE_CONFIGURED_PROVIDERS).toBe("opencode,codex");
+    expect(call.env.CADENCE_OPENCODE_BIN).toBe("file-only-opencode");
+  }
+});

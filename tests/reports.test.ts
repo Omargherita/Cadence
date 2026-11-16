@@ -363,10 +363,12 @@ it("periodically refreshes readiness and completes a waiting report after config
   clean.push(f.close);
   vi.stubEnv("PATH", f.dir);
   vi.stubEnv("CADENCE_OPENCODE_BIN", join(f.dir, "missing-opencode"));
-  vi.stubEnv("CADENCE_CONFIGURED_PROVIDERS", "");
+  vi.stubEnv("CADENCE_CONFIGURED_PROVIDERS", undefined);
+  const credentials = join(f.dir, "logged-in");
   await writeFile(join(f.dir, "codex"), `#!/usr/bin/node
 const fs = require('fs'), args = process.argv.slice(2);
 if (args.includes('--help')) console.log(${JSON.stringify(codexFlags)});
+else if (args[0] === "login") process.exit(fs.existsSync(${JSON.stringify(credentials)}) ? 0 : 1);
 else {
   fs.readFileSync(0);
   fs.writeFileSync(args[args.indexOf('-o') + 1], JSON.stringify({summary:'Ready now',completed:[],concerns:[],nextWeek:[]}));
@@ -379,7 +381,7 @@ else {
   const id = built.reports.enqueue("2026-11-07", "manual")!;
   await built.reports.tick();
   expect(f.db.prepare("SELECT status,attempts FROM weekly_reports WHERE id=?").get(id)).toEqual({ status: "pending", attempts: 0 });
-  vi.stubEnv("CADENCE_CONFIGURED_PROVIDERS", "codex");
+  await writeFile(credentials, "ready");
   await vi.waitFor(() => expect(provider.readiness.configured).toBe(true), { timeout: 3000 });
   await vi.waitFor(() => expect(f.db.prepare("SELECT status,attempts FROM weekly_reports WHERE id=?").get(id)).toEqual({ status: "succeeded", attempts: 1 }), { timeout: 10000 });
   expect(provider.readiness.lastRun?.ok).toBe(true);

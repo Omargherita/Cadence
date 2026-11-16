@@ -10,7 +10,7 @@ import { join, extname } from "node:path";
 import { z } from "zod";
 import { DateTime } from "luxon";
 import { passageSchema, categories } from "../shared/types.js";
-import { config, validateSqliteBindingPath, type Config } from "./config.js";
+import { config, loadDesktopRuntimeEnv, validateSqliteBindingPath, type Config } from "./config.js";
 import { openDb, type Db } from "./db/index.js";
 import { acquireRuntimeLock, assertSignalOwned, RuntimeLockError } from "./runtime-lock.js";
 import { createProviders } from "./providers/index.js";
@@ -35,6 +35,7 @@ const idParam = z.object({ id: z.string().uuid() });
 export async function buildApp(
   options: {
     cfg?: Config;
+    env?: NodeJS.ProcessEnv;
     db?: Db;
     /** Injected databases still require runtime ownership unless explicitly disabled. */
     runtimeLock?: boolean;
@@ -44,7 +45,8 @@ export async function buildApp(
     onLockLost?: () => void;
   } = {},
 ) {
-  const cfg = options.cfg ?? config();
+  const env = loadDesktopRuntimeEnv(options.env);
+  const cfg = options.cfg ?? config(env);
   validateSqliteBindingPath(cfg.sqliteBindingPath);
   let ownedDb: Db | undefined;
   let initializedApp: FastifyInstance | undefined;
@@ -167,7 +169,7 @@ export async function buildApp(
     const previews = new PreviewService(db, media, lock?.signal);
     // Reconcile and sweep fully before HTTP readiness or take worker recovery.
     await previews.reconcile();
-    const providers = createProviders();
+    const providers = createProviders(env);
     if (options.probeProviders !== false)
       await Promise.all(providers.map((p) => p.probe(lock?.signal)));
     const reports = new ReportService(db, providers, cfg.tz, lock?.signal),

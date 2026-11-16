@@ -1,0 +1,32 @@
+appId: dev.cadence.desktop
+productName: Cadence
+directories:
+  output: release
+linux:
+  target:
+    - dir
+  executableName: cadence
+  icon: deploy/desktop/cadence.svg
+npmRebuild: false
+asar: true
+# Package the already installed, pinned Electron without downloading another copy.
+electronDist: node_modules/electron/dist
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - client/dist/**/*
+  - package.json
+  - '!dist-electron/native/**'
+  - '!node_modules/better-sqlite3/build/**'
+  - '!node_modules/better-sqlite3/deps/**'
+extraResources:
+  - from: analyzer
+    to: analyzer
+    filter:
+      - analyze.py
+      - requirements.txt
+      - requirements.lock
+  - from: dist-electron/native/better_sqlite3.node
+    to: native/better_sqlite3.node
+  - from: deploy/desktop/cadence.svg
+    to: cadence.svg

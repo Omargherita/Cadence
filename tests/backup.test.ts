@@ -90,8 +90,8 @@ it("defines a oneshot online backup service with runtime environment overrides a
   expect(service).toContain("Environment=CADENCE_DATA_DIR=/home/omar/.local/share/cadence/v2");
   expect(service).toContain("EnvironmentFile=-/home/omar/.config/cadence/v2.env");
   const command = await backupCommand();
-  expect(command).toBe(script);
-  const info = await stat(command);
+  expect(command).toMatch(/\/scripts\/backup-db\.sh$/);
+  const info = await stat(script);
   expect(info.isFile()).toBe(true);
   expect(info.mode & 0o777).toBe(0o755);
   const active = [
@@ -112,8 +112,7 @@ it("schedules persistent daily backups through the backup service", async () => 
   expect(await unitSection("cadence-backup.timer", "Install")).toContain("WantedBy=timers.target");
 });
 
-it("executes the scheduled service command with zero downtime while the live server owns its runtime lock", async () => {
-  const command = await backupCommand();
+it("executes the checkout-local backup script with zero downtime while the live server owns its runtime lock", async () => {
   const dir = await root();
   const backups = join(await root(), "scheduled backups");
   const system = await buildApp({ cfg: config({ CADENCE_DATA_DIR: dir }), workers: false, probeProviders: false });
@@ -134,7 +133,7 @@ it("executes the scheduled service command with zero downtime while the live ser
   };
   await assertLive();
   let finished = false;
-  const execution = exec(command, [], {
+  const execution = exec(script, [], {
     env: { ...process.env, CADENCE_DATA_DIR: dir, CADENCE_BACKUP_DIR: backups }, timeout: 15_000,
   }).finally(() => { finished = true; });
   let probes = 0;

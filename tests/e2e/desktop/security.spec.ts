@@ -121,16 +121,22 @@ test.describe("Electron security boundary", () => {
       a.click();
       a.remove();
     });
-    let downloadedName: string | undefined;
+    let downloadedContent: unknown;
     await expect
       .poll(async () => {
         const files = await readdir(desktop.downloads);
-        downloadedName = files.find((f) => f.endsWith("security-export.json"));
-        return downloadedName;
+        const downloadedName = files.find((f) => f.endsWith("security-export.json"));
+        if (!downloadedName) return undefined;
+        try {
+          downloadedContent = JSON.parse(
+            await readFile(join(desktop.downloads, downloadedName), "utf8"),
+          );
+          return downloadedContent;
+        } catch {
+          return undefined;
+        }
       })
-      .toBeTruthy();
-    const downloadedContent = await readFile(join(desktop.downloads, downloadedName!), "utf8");
-    expect(JSON.parse(downloadedContent)).toEqual({ ok: true });
+      .toEqual({ ok: true });
 
     // 4. Token stripping, off-origin will-navigate block, and non-HTTPS window.open denial.
     await withProbeServer(async (probeUrl, hits) => {

@@ -12,7 +12,7 @@ export interface LifecycleStatus {
 }
 export interface Backend {
   port: number;
-  /** Must resolve only after HTTP, workers, SQLite and the runtime lock are closed. */
+  /** Must resolve only after HTTP, workers, SQL Server pool and the runtime lock are closed. */
   close(): Promise<void>;
 }
 export interface StartOptions {

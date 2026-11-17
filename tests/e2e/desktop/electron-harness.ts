@@ -9,6 +9,8 @@ import { fileURLToPath } from "node:url";
 import JSZip from "jszip";
 import sharp from "sharp";
 import { parseDesktopRuntimeEnv } from "../../../server/desktop-env.js";
+import type { DbConfig } from "../../../server/config.js";
+import { provisionTestDatabase, type ProvisionedTestDb } from "../../db-provision.js";
 import { pdf, xml } from "../../helpers.js";
 
 export { expect, pdf, xml };
@@ -50,6 +52,7 @@ export interface DesktopPaths {
   downloads: string;
   binDir: string;
   python: string;
+  dbConfig: Readonly<DbConfig>;
 }
 export type ProviderMode = "disabled" | "deterministic";
 export interface DesktopLaunchOptions {
@@ -63,7 +66,7 @@ export interface DesktopLaunchOptions {
   beforeLaunch?: (paths: Readonly<DesktopPaths>, env: NodeJS.ProcessEnv) => Promise<void>;
 }
 export interface DesktopHarnessOptions extends DesktopLaunchOptions {
-  /** Seed SQLite/media, config files, or .restore-in-progress before the first launch. */
+  /** Seed media, config files, or .restore-in-progress before the first launch. */
   prepare?: (paths: Readonly<DesktopPaths>) => Promise<void>;
   /** Custom deterministic teacher/report responses, serialized into the temporary shims. */
   providerResponses?: { teacher?: unknown; report?: unknown };
@@ -111,7 +114,11 @@ export class DesktopHarness {
   private disposed = false;
   readonly traces: string[] = [];
   private readonly ambient: NodeJS.ProcessEnv;
-  private constructor(readonly paths: Readonly<DesktopPaths>, private options: DesktopHarnessOptions) {
+  private constructor(
+    readonly paths: Readonly<DesktopPaths>,
+    private options: DesktopHarnessOptions,
+    private readonly provisionedDb: ProvisionedTestDb,
+  ) {
     this.ambient = { ...process.env };
     // Runtime configuration and provider settings must not leak in from the host.
     for (const key of Object.keys(this.ambient))
@@ -120,14 +127,20 @@ export class DesktopHarness {
   }
   static async create(options: DesktopHarnessOptions = {}): Promise<DesktopHarness> {
     const python = await resolveHostPython();
-    const root = await mkdtemp(join(tmpdir(), "cadence-electron-e2e-"));
-    const paths: DesktopPaths = {
-      root, python, home: join(root, "home"), configHome: join(root, "config"),
-      dataHome: join(root, "data"), cacheHome: join(root, "cache"),
-      dataDir: join(root, "data/cadence/v2"), downloads: join(root, "downloads"), binDir: join(root, "bin"),
-    };
-    const harness = new DesktopHarness(Object.freeze(paths), options);
+    const provisionedDb = await provisionTestDatabase({ env: process.env });
+    let root: string | undefined;
+    let harness: DesktopHarness | undefined;
+    const systemTmp = tmpdir();
+    const tmpBase = systemTmp.length > 48 ? "/tmp" : systemTmp;
     try {
+      root = await mkdtemp(join(tmpBase, "cadence-e2e-"));
+      const paths: DesktopPaths = {
+        root, python, home: join(root, "home"), configHome: join(root, "config"),
+        dataHome: join(root, "data"), cacheHome: join(root, "cache"),
+        dataDir: join(root, "data/cadence/v2"), downloads: join(root, "downloads"), binDir: join(root, "bin"),
+        dbConfig: Object.freeze({ ...provisionedDb.dbConfig }),
+      };
+      harness = new DesktopHarness(Object.freeze(paths), options, provisionedDb);
       for (const path of [paths.home, paths.configHome, paths.dataHome, paths.cacheHome, paths.dataDir, paths.downloads, paths.binDir, join(root, "tmp"), join(root, "state")])
         await mkdir(path, { recursive: true });
       await writeFile(join(paths.configHome, "user-dirs.dirs"), `XDG_DOWNLOAD_DIR="${paths.downloads}"\n`);
@@ -136,7 +149,15 @@ export class DesktopHarness {
       if (options.autoLaunch !== false) await harness.launch();
       return harness;
     } catch (error) {
-      await harness.dispose();
+      if (harness) {
+        await harness.dispose();
+      } else {
+        try {
+          await provisionedDb.cleanup();
+        } finally {
+          if (root) await rm(root, { recursive: true, force: true });
+        }
+      }
       throw error;
     }
   }
@@ -151,6 +172,7 @@ export class DesktopHarness {
   get dataDir() { return this.paths.dataDir; }
   get home() { return this.paths.home; }
   get downloads() { return this.paths.downloads; }
+  get dbConfig() { return this.paths.dbConfig; }
 
   async launch(overrides: DesktopLaunchOptions = {}): Promise<Page> {
     if (this.disposed) throw new Error("Desktop harness is disposed");
@@ -162,8 +184,20 @@ export class DesktopHarness {
       XDG_STATE_HOME: join(this.paths.root, "state"), XDG_DOWNLOAD_DIR: this.paths.downloads,
       CADENCE_DATA_DIR: this.paths.dataDir, TMPDIR: join(this.paths.root, "tmp"),
     };
+    const db = this.provisionedDb.dbConfig;
+    const dbDefaults: NodeJS.ProcessEnv = {
+      CADENCE_DB_SERVER: db.server,
+      CADENCE_DB_PORT: String(db.port),
+      CADENCE_DB_DATABASE: db.database,
+      CADENCE_DB_USER: db.user,
+      CADENCE_DB_PASSWORD: db.password,
+      CADENCE_DB_ENCRYPT: String(db.encrypt),
+      CADENCE_DB_TRUST_SERVER_CERTIFICATE: String(db.trustServerCertificate),
+      CADENCE_DB_CONNECTION_TIMEOUT_MS: String(db.connectionTimeoutMs),
+      CADENCE_DB_REQUEST_TIMEOUT_MS: String(db.requestTimeoutMs),
+    };
     const env: NodeJS.ProcessEnv = {
-      ...this.ambient, CADENCE_PYTHON_BIN: this.paths.python, CADENCE_DISABLE_REPORTS: "1",
+      ...this.ambient, ...dbDefaults, CADENCE_PYTHON_BIN: this.paths.python, CADENCE_DISABLE_REPORTS: "1",
       ...this.options.env, ...overrides.env, ...fixed,
     };
     await options.beforeLaunch?.(this.paths, env);
@@ -209,15 +243,23 @@ export class DesktopHarness {
     this.application = undefined;
     this.window = undefined;
   }
-  /** Retain HOME, SQLite, media and Chromium storage; only replace the Electron process. */
+  /** Retain HOME, SQL Server database, media and Chromium storage; only replace the Electron process. */
   async restart(options: DesktopLaunchOptions = {}): Promise<Page> {
     await this.close();
     return this.launch(options);
   }
   async dispose(): Promise<void> {
-    await this.close();
-    await rm(this.paths.root, { recursive: true, force: true });
+    if (this.disposed) return;
     this.disposed = true;
+    try {
+      await this.close();
+    } finally {
+      try {
+        await this.provisionedDb.cleanup();
+      } finally {
+        await rm(this.paths.root, { recursive: true, force: true });
+      }
+    }
   }
   apiUrl(path: string) { return apiUrl(this.page, path); }
   request(path: string, options: RendererRequestOptions = {}) { return rendererRequest(this.page, path, options); }

@@ -9,7 +9,6 @@ export function desktopAppRoot(moduleUrl: string, appPath: string, packaged: boo
 export function desktopPaths(appRoot: string, resources: string, packaged: boolean) {
   return {
     analyzer: resolve(packaged ? resources : appRoot, "analyzer/analyze.py"),
-    sqliteBindingPath: resolve(packaged ? resources : resolve(appRoot, "dist-electron"), "native/better_sqlite3.node"),
     clientDir: resolve(appRoot, "client/dist"),
     icon: resolve(appRoot, "dist-electron/cadence-256.png"),
   };
@@ -23,7 +22,7 @@ const messages = {
   lock: ["Your workspace is already open", "Close the other Cadence instance using this data folder, then retry."],
   restore: ["A restore needs attention", "Finish or recover the interrupted restore before retrying. Your data has been left in place."],
   python: ["Python is unavailable", "Check the configured Python installation, then retry."],
-  database: ["Your database could not open", "Check that your data folder is accessible and the desktop installation is complete, then retry."],
+  database: ["Could not connect to the database", "Check that SQL Server is running and your connection settings are valid, then retry."],
   error: ["Cadence could not start", "Check your desktop installation and data folder, then retry."],
   shutting_down: ["Closing Cadence", "Waiting for your workspace to close safely."],
   stopped: ["Cadence is closed", "Your workspace has closed."],
@@ -37,7 +36,7 @@ export function presentStatus(status: Readonly<LifecycleStatus>) {
     if (/restore-in-progress|incomplete restore/i.test(error)) category = "restore";
     else if (/runtime lock|RuntimeLockError/i.test(error)) category = "lock";
     else if (/python/i.test(error)) category = "python";
-    else if (/sqlite|database|SQLITE_|\.node\b/i.test(error)) category = "database";
+    else if (/sql\s*server|mssql|tedious|database|elogin|esocket|login failed|db\.password/i.test(error)) category = "database";
   }
   const [title, message] = messages[category];
   return Object.freeze({ state: status.state, generation: status.generation, category, title, message,

@@ -165,7 +165,7 @@ test.describe("Packaged analysis & weekly reports desktop workflow", () => {
       },
     });
 
-    test("weekly report unread inbox, attributed synthesis, breakdown, manual trigger, and SQLite persistence", async ({
+    test("weekly report unread inbox, attributed synthesis, breakdown, manual trigger, and SQL Server persistence", async ({
       desktop,
       page,
     }) => {

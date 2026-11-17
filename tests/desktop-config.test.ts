@@ -85,8 +85,8 @@ it("merges explicit environment over file over defaults and protects Main-only o
   vi.stubEnv("CADENCE_TZ", "Australia/Sydney");
   vi.stubEnv("XDG_CONFIG_HOME", env.XDG_CONFIG_HOME);
   expect(config().tz).toBe("Australia/Sydney");
-  expect(config(env, { host: "127.0.0.1", port: 0, desktopToken: "secret", sqliteBindingPath: "/tmp/sqlite.node", analyzer: "/tmp/analyze.py", clientDir: "/tmp/client", dataDir: "/tmp/override", python: "/tmp/python" }))
-    .toMatchObject({ host: "127.0.0.1", port: 0, desktopToken: "secret", dataDir: "/tmp/override", python: "/tmp/python", analyzer: "/tmp/analyze.py", clientDir: "/tmp/client", sqliteBindingPath: "/tmp/sqlite.node" });
+  expect(config(env, { host: "127.0.0.1", port: 0, desktopToken: "secret", analyzer: "/tmp/analyze.py", clientDir: "/tmp/client", dataDir: "/tmp/override", python: "/tmp/python" }))
+    .toMatchObject({ host: "127.0.0.1", port: 0, desktopToken: "secret", dataDir: "/tmp/override", python: "/tmp/python", analyzer: "/tmp/analyze.py", clientDir: "/tmp/client" });
   const merged = loadDesktopRuntimeEnv(env);
   expect(merged.PATH).toBe(`/usr/bin:${home}/.opencode/bin:${home}/.local/bin`);
   expect(loadDesktopRuntimeEnv(merged)).toEqual(merged);
@@ -94,7 +94,7 @@ it("merges explicit environment over file over defaults and protects Main-only o
   expect(config(env)).toMatchObject({ dataDir: join(home, ".local/share/cadence/v2"), tz: "Asia/Amman" });
   expect(env).not.toHaveProperty("PATH");
 });
-it.each(["dataDir", "python", "analyzer", "clientDir", "sqliteBindingPath"] as const)("rejects invalid %s paths", async (key) => {
+it.each(["dataDir", "python", "analyzer", "clientDir"] as const)("rejects invalid %s paths", async (key) => {
   const { env } = await fixture();
   for (const path of ["relative", "~/somewhere", "/tmp/~invalid", ""])
     expect(() => config(env, { [key]: path })).toThrow(/absolute/);

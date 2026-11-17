@@ -3,12 +3,6 @@ import { fileURLToPath } from "node:url";
 export { loadDesktopRuntimeEnv } from "./desktop-env.js";
 import { loadDesktopRuntimeEnv } from "./desktop-env.js";
 
-export function validateSqliteBindingPath(path: string | undefined): void {
-  if (path !== undefined &&
-      (typeof path !== "string" || !path.trim() || !isAbsolute(path) || path.includes("~")))
-    throw new Error("sqliteBindingPath must be an absolute non-empty path with no ~");
-}
-
 export function resolvePackageRoot(moduleUrl = import.meta.url): string {
   const parent = dirname(dirname(fileURLToPath(moduleUrl)));
   return ["dist", "dist-electron"].includes(basename(parent)) ? dirname(parent) : parent;
@@ -37,7 +31,6 @@ export interface Config {
   clientDir: string;
   db: DbConfig;
   desktopToken?: string;
-  sqliteBindingPath?: string;
 }
 
 function parseNonEmptyDbString(raw: string | undefined, fallback: string, key: string): string {
@@ -156,7 +149,6 @@ export function config(
     db: parseDbConfig(env),
     ...overrides,
   };
-  validateSqliteBindingPath(cfg.sqliteBindingPath);
   validateDbConfig(cfg.db);
   for (const path of [cfg.dataDir, cfg.python, cfg.analyzer, cfg.clientDir])
     if (!isAbsolute(path) || path.includes("~"))

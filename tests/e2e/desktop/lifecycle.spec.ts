@@ -89,13 +89,13 @@ test.describe("Desktop lifecycle & recovery flows", () => {
         holdFlagPath = join(paths.root, "hold-teardown");
         startedFlagPath = join(paths.root, "analyzer-started");
         const pythonWrapper = join(paths.binDir, "python-teardown-wrapper");
-        // When holdFlagPath exists, hold stdout/stderr open via a short-lived detached sleep (800ms)
+        // When holdFlagPath exists, hold stdout/stderr open via a short-lived detached sleep (2s)
         // so TakeWorker's pipe wait keeps stopBackend() pending after SIGKILL aborts the wrapper.
         await writeFile(
           pythonWrapper,
           `#!/bin/sh
 if [ -f "${holdFlagPath}" ]; then
-  setsid /bin/sleep 0.8 </dev/null &
+  setsid /bin/sleep 2 </dev/null &
   : > "${startedFlagPath}"
   exec /bin/sleep 5
 fi
@@ -113,9 +113,18 @@ exec "${paths.python}" "$@"
       expect(port1).toBeGreaterThan(0);
 
       // Concurrent second instance using the same profile fails requestSingleInstanceLock() and exits cleanly.
+      const baseAmbient = Object.fromEntries(
+        Object.entries(process.env).filter(
+          ([key]) =>
+            !key.startsWith("CADENCE_") &&
+            !key.startsWith("OPENCODE_") &&
+            key !== "NODE_OPTIONS" &&
+            key !== "ELECTRON_RUN_AS_NODE",
+        ),
+      );
       const secondEnv = Object.fromEntries(
         Object.entries({
-          ...process.env,
+          ...baseAmbient,
           HOME: desktop.paths.home,
           XDG_CONFIG_HOME: desktop.paths.configHome,
           XDG_DATA_HOME: desktop.paths.dataHome,
@@ -124,6 +133,15 @@ exec "${paths.python}" "$@"
           XDG_DOWNLOAD_DIR: desktop.paths.downloads,
           CADENCE_DATA_DIR: desktop.paths.dataDir,
           CADENCE_PYTHON_BIN: desktop.paths.python,
+          CADENCE_DB_SERVER: desktop.dbConfig.server,
+          CADENCE_DB_PORT: String(desktop.dbConfig.port),
+          CADENCE_DB_DATABASE: desktop.dbConfig.database,
+          CADENCE_DB_USER: desktop.dbConfig.user,
+          CADENCE_DB_PASSWORD: desktop.dbConfig.password,
+          CADENCE_DB_ENCRYPT: String(desktop.dbConfig.encrypt),
+          CADENCE_DB_TRUST_SERVER_CERTIFICATE: String(desktop.dbConfig.trustServerCertificate),
+          CADENCE_DB_CONNECTION_TIMEOUT_MS: String(desktop.dbConfig.connectionTimeoutMs),
+          CADENCE_DB_REQUEST_TIMEOUT_MS: String(desktop.dbConfig.requestTimeoutMs),
           CADENCE_DISABLE_REPORTS: "1",
           CADENCE_CONFIGURED_PROVIDERS: "",
           TMPDIR: join(desktop.paths.root, "tmp"),
@@ -150,6 +168,9 @@ exec "${paths.python}" "$@"
       // Baseline: credentials and IPC on P1 are active before lock loss.
       expect((await page.evaluate(() => window.cadenceDesktop!.getStatus())).state).toBe("running");
 
+      // Locate the .runtime.lock holder before starting the held TakeWorker job so /proc scan adds no delay.
+      const holderPid = await findLockHolderPid(desktop.dataDir);
+
       // Start an in-flight TakeWorker job so stopBackend() remains pending briefly after SIGKILL.
       await writeFile(holdFlagPath, "1\n");
       const piece = await desktop.seedPiece("Lock Loss Piece");
@@ -159,19 +180,21 @@ exec "${paths.python}" "$@"
         files: [{ ...fixtures.midi(), field: "file" }],
       });
       await expect
-        .poll(async () => {
-          try {
-            await access(startedFlagPath);
-            return true;
-          } catch {
-            return false;
-          }
-        })
+        .poll(
+          async () => {
+            try {
+              await access(startedFlagPath);
+              return true;
+            } catch {
+              return false;
+            }
+          },
+          { intervals: [20, 40] },
+        )
         .toBe(true);
       await rm(holdFlagPath, { force: true });
 
       // Kill the runtime lock holder process mid-session to trigger onLockLost.
-      const holderPid = await findLockHolderPid(desktop.dataDir);
       process.kill(holderPid, "SIGKILL");
 
       // During pending teardown (before lock_lost recovery replaces the P1 app document),

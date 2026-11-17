@@ -16,9 +16,6 @@ files:
   - dist-electron/**/*
   - client/dist/**/*
   - package.json
-  - '!dist-electron/native/**'
-  - '!node_modules/better-sqlite3/build/**'
-  - '!node_modules/better-sqlite3/deps/**'
 extraResources:
   - from: analyzer
     to: analyzer
@@ -26,7 +23,5 @@ extraResources:
       - analyze.py
       - requirements.txt
       - requirements.lock
-  - from: dist-electron/native/better_sqlite3.node
-    to: native/better_sqlite3.node
   - from: deploy/desktop/cadence.svg
     to: cadence.svg

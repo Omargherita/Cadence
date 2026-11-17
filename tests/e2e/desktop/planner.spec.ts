@@ -3,7 +3,7 @@ import { expect, test } from "./electron-harness.js";
 test.describe("Planner & Kanban desktop workflow", () => {
   test.use({ desktopOptions: { providers: "disabled" } });
 
-  test("Kanban pre-planning, pointer drag, day-of cancel and reopen, next-week task lock, editing, and SQLite persistence", async ({
+  test("Kanban pre-planning, pointer drag, day-of cancel and reopen, next-week task lock, editing, and SQL Server persistence", async ({
     desktop,
     page,
   }) => {

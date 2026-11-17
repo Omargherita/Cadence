@@ -3,7 +3,7 @@ import { expect, fixtures, test } from "./electron-harness.js";
 test.describe("Piano Studio desktop workflow", () => {
   test.use({ desktopOptions: { providers: "deterministic" } });
 
-  test("sheet-gated Add Piece, MusicXML, manual points, Type-2 rejection, playable MIDI, real analysis, teacher citations, and SQLite persistence", async ({
+  test("sheet-gated Add Piece, MusicXML, manual points, Type-2 rejection, playable MIDI, real analysis, teacher citations, and SQL Server persistence", async ({
     desktop,
     electronApp,
     page,

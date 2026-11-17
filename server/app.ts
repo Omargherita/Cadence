@@ -10,7 +10,7 @@ import { join, extname } from "node:path";
 import { z } from "zod";
 import { DateTime } from "luxon";
 import { passageSchema, categories } from "../shared/types.js";
-import { config, loadDesktopRuntimeEnv, validateSqliteBindingPath, type Config } from "./config.js";
+import { config, loadDesktopRuntimeEnv, type Config } from "./config.js";
 import {
   acquireDbRuntimeLock,
   openDb,
@@ -67,7 +67,6 @@ export async function buildApp(options: BuildOptions = {}) {
     throw new Error("desktopToken must be non-empty");
   const expectedBuf = desktopToken === undefined
     ? undefined : Buffer.from(desktopToken, "utf8");
-  validateSqliteBindingPath(cfg.sqliteBindingPath);
 
   let ownedDb: Db | undefined;
   let initializedApp: FastifyInstance | undefined;

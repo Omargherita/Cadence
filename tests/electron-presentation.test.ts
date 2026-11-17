@@ -11,8 +11,11 @@ describe("desktop presentation", () => {
     ["Runtime lock already held for /secret", "lock"],
     ["Incomplete restore: .restore-in-progress exists", "restore"],
     ["Python is unavailable: /secret/python", "python"],
-    ["Could not locate better_sqlite3.node", "database"],
-    ["SQLITE_CANTOPEN", "database"],
+    ["mssql ConnectionError: Failed to connect to SQL Server", "database"],
+    ["tedious ESOCKET: connection lost", "database"],
+    ["ELOGIN: Login failed for user 'cadence'", "database"],
+    ["db.password must be a non-empty string", "database"],
+    ["Database unavailable", "database"],
     ["<script>token=super-secret</script>", "error"],
   ])("shows safe recovery copy for %s", (error, category) => {
     const status = presentStatus({ state: "error", generation: 1, error });
@@ -32,8 +35,8 @@ describe("desktop presentation", () => {
   it("resolves direct launch and builder resources", () => {
     expect(desktopAppRoot("file:///repo/dist-electron/electron/main.js", "/repo/dist-electron/electron", false)).toBe("/repo");
     expect(desktopAppRoot("file:///resources/app.asar/dist-electron/electron/main.js", "/resources/app.asar", true)).toBe("/resources/app.asar");
-    expect(desktopPaths("/repo", "/electron", false)).toEqual({ analyzer: "/repo/analyzer/analyze.py", sqliteBindingPath: "/repo/dist-electron/native/better_sqlite3.node", clientDir: "/repo/client/dist", icon: "/repo/dist-electron/cadence-256.png" });
-    expect(desktopPaths("/resources/app.asar", "/resources", true)).toEqual({ analyzer: "/resources/analyzer/analyze.py", sqliteBindingPath: "/resources/native/better_sqlite3.node", clientDir: "/resources/app.asar/client/dist", icon: "/resources/app.asar/dist-electron/cadence-256.png" });
+    expect(desktopPaths("/repo", "/electron", false)).toEqual({ analyzer: "/repo/analyzer/analyze.py", clientDir: "/repo/client/dist", icon: "/repo/dist-electron/cadence-256.png" });
+    expect(desktopPaths("/resources/app.asar", "/resources", true)).toEqual({ analyzer: "/resources/analyzer/analyze.py", clientDir: "/resources/app.asar/client/dist", icon: "/resources/app.asar/dist-electron/cadence-256.png" });
   });
   it("ships a readable runtime PNG source without requiring a desktop build", () => {
     const icon = new URL("../deploy/desktop/cadence-256.png", import.meta.url);

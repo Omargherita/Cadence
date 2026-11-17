@@ -84,7 +84,7 @@ if [[ ${CADENCE_PYTHON_BIN+x} ]]; then resolved_python="$CADENCE_PYTHON_BIN"
 elif "$has_python"; then resolved_python="$file_python"
 else resolved_python="$resolved_data/analyzer-venv/bin/python"; fi
 resolved_python="$(absolute "$resolved_python")"
-for binary in /usr/bin/pdfinfo /usr/bin/pdftoppm /usr/bin/ffmpeg /usr/bin/ffprobe /usr/bin/sqlite3 /usr/bin/flock "$resolved_python"; do
+for binary in /usr/bin/pdfinfo /usr/bin/pdftoppm /usr/bin/ffmpeg /usr/bin/ffprobe /usr/bin/flock "$resolved_python"; do
   [[ -f "$binary" && -x "$binary" ]] || fail "Required executable missing: $binary"
 done
 source_dir="$repo_dir/release/linux-unpacked"

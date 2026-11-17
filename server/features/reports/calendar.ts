@@ -1,6 +1,6 @@
 import { DateTime } from "luxon";
 import { randomUUID } from "node:crypto";
-import { type Db, immediate, now } from "../../db/index.js";
+import { type Db, type DbExecutor, now } from "../../db/index.js";
 import type { Task } from "../tasks/service.js";
 export function weekAt(instant: DateTime = DateTime.utc(), tz = "Asia/Amman") {
   const local = instant.setZone(tz);
@@ -18,85 +18,140 @@ export function weekBounds(weekStart: string, tz: string) {
     throw new Error("Week must start on Saturday");
   return { start, end: start.plus({ weeks: 1 }) };
 }
-function snapshot(db: Db, cutoff: string) {
-  return db
-    .prepare(
-      `SELECT e.snapshot_json FROM task_events e JOIN (SELECT task_id,MAX(id) id FROM task_events WHERE occurred_at < ? GROUP BY task_id) latest ON e.id=latest.id ORDER BY e.task_id`,
-    )
-    .all(cutoff)
-    .map(
-      (r) => JSON.parse((r as { snapshot_json: string }).snapshot_json) as Task,
-    )
+async function snapshot(
+  exec: DbExecutor,
+  cutoff: string,
+  signal?: AbortSignal,
+): Promise<Task[]> {
+  const rows = await exec.query<{ snapshot_json: string }>(
+    `SELECT e.snapshot_json
+     FROM dbo.task_events e
+     JOIN (SELECT task_id, MAX(id) AS id FROM dbo.task_events WHERE occurred_at < @p0 GROUP BY task_id) latest
+       ON e.id = latest.id
+     ORDER BY e.task_id;`,
+    [cutoff],
+    signal,
+  );
+  return rows
+    .map((r) => JSON.parse(r.snapshot_json) as Task)
     .filter((t) => !t.finished && !t.canceled_at);
 }
-export function freezeBaseline(
+export async function freezeBaselineTx(
+  tx: DbExecutor,
+  weekStart: string,
+  tz: string,
+  instant: DateTime = DateTime.utc(),
+  signal?: AbortSignal,
+): Promise<{ kind: string; tasks_json: string }> {
+  const { start, end } = weekBounds(weekStart, tz);
+  const row = await tx.queryOne<{ kind: string; tasks_json: string }>(
+    "SELECT kind, tasks_json FROM dbo.week_baselines WITH (UPDLOCK, HOLDLOCK) WHERE week_start = @p0;",
+    [weekStart],
+    signal,
+  );
+  if (instant < start) throw new Error("Week has not started");
+  if (row && row.kind !== "planned") return row;
+  const first = await tx.queryOne<{ at: string | null }>(
+    "SELECT MIN(occurred_at) AS at FROM dbo.task_events;",
+    [],
+    signal,
+  );
+  const initial = !first?.at || DateTime.fromISO(first.at) > start;
+  const kind = initial ? "midweek_initial" : "frozen";
+  let state = await snapshot(
+    tx,
+    initial
+      ? (instant < end ? instant : end).toUTC().toISO()!
+      : start.toUTC().toISO()!,
+    signal,
+  );
+  if (row?.kind === "planned") {
+    const selected = new Set(
+      (JSON.parse(row.tasks_json) as Task[]).map((t) => t.id),
+    );
+    state = state.filter((t) => selected.has(t.id));
+  }
+  state = state.filter(
+    (t) =>
+      !t.planned_date ||
+      (t.planned_date >= weekStart && t.planned_date < end.toISODate()!),
+  );
+  const tasks = JSON.stringify(state);
+  if (row) {
+    await tx.execute(
+      `UPDATE dbo.week_baselines
+       SET kind = @p1, tasks_json = @p2, frozen_at = @p3
+       WHERE week_start = @p0;`,
+      [weekStart, kind, tasks, instant.toISO()!],
+      signal,
+    );
+  } else {
+    await tx.execute(
+      `INSERT INTO dbo.week_baselines (id, week_start, starts_at, kind, tasks_json, frozen_at, created_at)
+       VALUES (@p0, @p1, @p2, @p3, @p4, @p5, @p6);`,
+      [
+        randomUUID(),
+        weekStart,
+        start.toUTC().toISO()!,
+        kind,
+        tasks,
+        instant.toISO()!,
+        now(),
+      ],
+      signal,
+    );
+  }
+  return { kind, tasks_json: tasks };
+}
+export async function freezeBaseline(
   db: Db,
   weekStart: string,
   tz: string,
   instant: DateTime = DateTime.utc(),
+  signal?: AbortSignal,
 ) {
-  return immediate(db, () => {
-    const { start, end } = weekBounds(weekStart, tz);
-    const row = db
-      .prepare("SELECT * FROM week_baselines WHERE week_start=?")
-      .get(weekStart) as { kind: string; tasks_json: string } | undefined;
-    if (instant < start) throw new Error("Week has not started");
-    if (row && row.kind !== "planned") return row;
-    const first = db
-      .prepare("SELECT MIN(occurred_at) at FROM task_events")
-      .get() as { at: string | null };
-    const initial = !first.at || DateTime.fromISO(first.at) > start;
-    const kind = initial ? "midweek_initial" : "frozen";
-    let state = snapshot(
-      db,
-      initial
-        ? (instant < end ? instant : end).toUTC().toISO()!
-        : start.toUTC().toISO()!,
-    );
-    if (row?.kind === "planned") {
-      const selected = new Set(
-        (JSON.parse(row.tasks_json) as Task[]).map((t) => t.id),
-      );
-      state = state.filter((t) => selected.has(t.id));
-    }
-    state = state.filter(
-      (t) =>
-        !t.planned_date ||
-        (t.planned_date >= weekStart && t.planned_date < end.toISODate()!),
-    );
-    const tasks = JSON.stringify(state);
-    db.prepare(
-      `INSERT INTO week_baselines(id,week_start,starts_at,kind,tasks_json,frozen_at,created_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(week_start) DO UPDATE SET kind=excluded.kind,tasks_json=excluded.tasks_json,frozen_at=excluded.frozen_at`,
-    ).run(
-      randomUUID(),
-      weekStart,
-      start.toUTC().toISO(),
-      kind,
-      tasks,
-      instant.toISO(),
-      now(),
-    );
-    return { kind, tasks_json: tasks };
-  });
+  return db.transaction(
+    (tx) => freezeBaselineTx(tx, weekStart, tz, instant, signal),
+    { signal },
+  );
 }
-export function editFutureBaseline(
+export async function editFutureBaseline(
   db: Db,
   weekStart: string,
   tasks: Task[],
   tz: string,
   instant: DateTime = DateTime.utc(),
+  signal?: AbortSignal,
 ) {
-  return immediate(db, () => {
-    const { start } = weekBounds(weekStart, tz);
-    if (instant >= start) throw new Error("Baseline is frozen at week start");
-    db.prepare(
-      `INSERT INTO week_baselines VALUES(?,?,?,'planned',?,NULL,?) ON CONFLICT(week_start) DO UPDATE SET tasks_json=excluded.tasks_json WHERE week_baselines.frozen_at IS NULL`,
-    ).run(
-      randomUUID(),
-      weekStart,
-      start.toUTC().toISO(),
-      JSON.stringify(tasks),
-      now(),
-    );
-  });
+  return db.transaction(
+    async (tx) => {
+      const { start } = weekBounds(weekStart, tz);
+      if (instant >= start) throw new Error("Baseline is frozen at week start");
+      const existing = await tx.queryOne<{ frozen_at: string | null }>(
+        "SELECT frozen_at FROM dbo.week_baselines WITH (UPDLOCK, HOLDLOCK) WHERE week_start = @p0;",
+        [weekStart],
+      );
+      if (existing) {
+        if (existing.frozen_at === null) {
+          await tx.execute(
+            "UPDATE dbo.week_baselines SET tasks_json = @p1 WHERE week_start = @p0 AND frozen_at IS NULL;",
+            [weekStart, JSON.stringify(tasks)],
+          );
+        }
+      } else {
+        await tx.execute(
+          `INSERT INTO dbo.week_baselines (id, week_start, starts_at, kind, tasks_json, frozen_at, created_at)
+           VALUES (@p0, @p1, @p2, N'planned', @p3, NULL, @p4);`,
+          [
+            randomUUID(),
+            weekStart,
+            start.toUTC().toISO()!,
+            JSON.stringify(tasks),
+            now(),
+          ],
+        );
+      }
+    },
+    { signal },
+  );
 }

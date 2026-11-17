@@ -1,7 +1,7 @@
 import { assertSignalOwned } from "../../runtime-lock.js";
 import { randomUUID } from "node:crypto";
 import { join, dirname } from "node:path";
-import { type Db, immediate, now } from "../../db/index.js";
+import { type Db, type DbExecutor, now } from "../../db/index.js";
 import { runProcess } from "../../providers/process.js";
 import { MediaStore, ownedFs, assertMediaRecoverySafe } from "./media-store.js";
 export type Piece = {
@@ -84,57 +84,105 @@ export class PreviewService {
   target(pieceId: string, page: number) {
     return `sheet-previews/${pieceId}/page-${page}.png`;
   }
-  private pieceExists(id: string) {
-    return !!this.db.prepare("SELECT 1 FROM pieces WHERE id=?").get(id);
+  async pieceExistsTx(tx: DbExecutor, id: string): Promise<boolean> {
+    return !!(await tx.queryOne(
+      "SELECT 1 AS present FROM dbo.pieces WHERE id = @p0;",
+      [id],
+      this.signal,
+    ));
   }
-  private jobExists(job: Job) {
+  private pieceExists(id: string): Promise<boolean> {
+    return this.pieceExistsTx(this.db, id);
+  }
+  async jobExistsTx(tx: DbExecutor, job: Job): Promise<boolean> {
     return (
-      this.pieceExists(job.piece_id) &&
-      !!this.db
-        .prepare("SELECT 1 FROM piece_preview_jobs WHERE id=? AND piece_id=?")
-        .get(job.id, job.piece_id)
+      (await this.pieceExistsTx(tx, job.piece_id)) &&
+      !!(await tx.queryOne(
+        "SELECT 1 AS present FROM dbo.piece_preview_jobs WHERE id = @p0 AND piece_id = @p1;",
+        [job.id, job.piece_id],
+        this.signal,
+      ))
     );
   }
-  enqueue(piece: Piece, pages: number[], initial = false) {
-    assertSignalOwned(this.signal);
-    return immediate(this.db, () => {
-      if (!this.pieceExists(piece.id)) return undefined;
-      return this.enqueueExisting(piece, pages, initial);
-    });
+  private jobExists(job: Job): Promise<boolean> {
+    return this.jobExistsTx(this.db, job);
   }
-  private enqueueExisting(piece: Piece, pages: number[], initial: boolean) {
+  async enqueue(piece: Piece, pages: number[], initial = false): Promise<string | undefined> {
+    assertSignalOwned(this.signal);
+    return this.db.transaction(
+      (tx) => this.enqueueTx(tx, piece, pages, initial),
+      { signal: this.signal },
+    );
+  }
+  async enqueueTx(
+    tx: DbExecutor,
+    piece: Piece,
+    pages: number[],
+    initial: boolean,
+  ): Promise<string | undefined> {
+    if (!(await this.pieceExistsTx(tx, piece.id))) return undefined;
     if (
       !pages.length ||
       pages.some((n) => !Number.isInteger(n) || n < 1 || n > piece.page_count)
     )
       throw new Error("Invalid preview pages");
-    const existing = this.db
-      .prepare(
-        "SELECT id FROM piece_preview_jobs WHERE piece_id=? AND is_initial_job=? AND status IN ('queued','running')",
-      )
-      .get(piece.id, +initial) as { id: string } | undefined;
+    const existing = await tx.queryOne<{ id: string }>(
+      `SELECT id
+       FROM dbo.piece_preview_jobs WITH (UPDLOCK, HOLDLOCK)
+       WHERE piece_id = @p0 AND is_initial_job = @p1 AND status IN (N'queued', N'running');`,
+      [piece.id, +initial],
+      this.signal,
+    );
     if (initial && existing) return existing.id;
     const id = randomUUID();
-    this.db
-      .prepare(
-        "INSERT INTO piece_preview_jobs VALUES(?,?,?,?,?, 'queued',NULL,0,?)",
-      )
-      .run(
+    await tx.execute(
+      `INSERT INTO dbo.piece_preview_jobs (id, piece_id, expected_pages_json, target_paths_json, is_initial_job, status, error, attempts, updated_at)
+       VALUES (@p0, @p1, @p2, @p3, @p4, N'queued', NULL, 0, @p5);`,
+      [
         id,
         piece.id,
         JSON.stringify(pages),
         JSON.stringify(pages.map((p) => this.target(piece.id, p))),
         +initial,
         now(),
-      );
+      ],
+      this.signal,
+    );
     return id;
   }
+  async readyTx(tx: DbExecutor, id: string, page: number, path: string): Promise<void> {
+    const existing = await tx.queryOne<{ piece_id: string }>(
+      `SELECT piece_id
+       FROM dbo.piece_preview_pages WITH (UPDLOCK, HOLDLOCK)
+       WHERE piece_id = @p0 AND page_number = @p1;`,
+      [id, page],
+      this.signal,
+    );
+    if (existing) {
+      await tx.execute(
+        `UPDATE dbo.piece_preview_pages
+         SET relative_path = @p2, state = N'ready'
+         WHERE piece_id = @p0 AND page_number = @p1;`,
+        [id, page, path],
+        this.signal,
+      );
+    } else {
+      await tx.execute(
+        `INSERT INTO dbo.piece_preview_pages (piece_id, page_number, relative_path, state)
+         VALUES (@p0, @p1, @p2, N'ready');`,
+        [id, page, path],
+        this.signal,
+      );
+    }
+  }
   async validPage(piece: string, page: number) {
-    const row = this.db
-      .prepare(
-        "SELECT relative_path FROM piece_preview_pages WHERE piece_id=? AND page_number=? AND state='ready'",
-      )
-      .get(piece, page) as { relative_path: string } | undefined;
+    const row = await this.db.queryOne<{ relative_path: string }>(
+      `SELECT relative_path
+       FROM dbo.piece_preview_pages
+       WHERE piece_id = @p0 AND page_number = @p1 AND state = N'ready';`,
+      [piece, page],
+      this.signal,
+    );
     return (
       !!row &&
       row.relative_path === this.target(piece, page) &&
@@ -149,57 +197,69 @@ export class PreviewService {
       (await Promise.all(pages.map((p) => this.validPage(piece.id, p)))).every(
         Boolean,
       );
-    immediate(this.db, () => {
-      if (!this.pieceExists(piece.id)) return;
-      const failure = this.db
-        .prepare(
-          "SELECT 1 FROM piece_preview_jobs WHERE piece_id=? AND is_initial_job=1 AND attempts>=3 AND status='failed'",
-        )
-        .get(piece.id);
-      this.db
-        .prepare("UPDATE pieces SET preview_status=? WHERE id=?")
-        .run(
-          valid ? "initial_ready" : failure ? "failed" : "pending",
-          piece.id,
+    await this.db.transaction(
+      async (tx) => {
+        if (!(await this.pieceExistsTx(tx, piece.id))) return;
+        const failure = await tx.queryOne(
+          `SELECT 1 AS present
+           FROM dbo.piece_preview_jobs
+           WHERE piece_id = @p0 AND is_initial_job = 1 AND attempts >= 3 AND status = N'failed';`,
+          [piece.id],
         );
-      if (!valid && !failure && pages.length) this.enqueue(piece, pages, true);
-    });
+        await tx.execute(
+          "UPDATE dbo.pieces SET preview_status = @p0 WHERE id = @p1;",
+          [valid ? "initial_ready" : failure ? "failed" : "pending", piece.id],
+        );
+        if (!valid && !failure && pages.length) {
+          await this.enqueueTx(tx, piece, pages, true);
+        }
+      },
+      { signal: this.signal },
+    );
   }
   async reconcile() {
     await assertMediaRecoverySafe(dirname(this.media.root), this.db, this.signal);
     // Validate existing ready rows first so corrupt or missing files cannot keep initial_ready.
-    for (const row of this.db
-      .prepare("SELECT * FROM piece_preview_pages")
-      .all() as {
+    const pageRows = await this.db.query<{
       piece_id: string;
       page_number: number;
       relative_path: string;
       state: string;
-    }[]) {
+    }>(
+      "SELECT piece_id, page_number, relative_path, state FROM dbo.piece_preview_pages;",
+      [],
+      this.signal,
+    );
+    for (const row of pageRows) {
       const valid =
         row.relative_path === this.target(row.piece_id, row.page_number) &&
         (await validImage(await this.media.path(row.relative_path), true, this.signal));
-      immediate(this.db, () => {
-        if (!this.pieceExists(row.piece_id)) return;
-        if (valid)
-          this.db
-            .prepare(
-              "UPDATE piece_preview_pages SET state='ready' WHERE piece_id=? AND page_number=?",
-            )
-            .run(row.piece_id, row.page_number);
-        else
-          this.db
-            .prepare(
-              "DELETE FROM piece_preview_pages WHERE piece_id=? AND page_number=?",
-            )
-            .run(row.piece_id, row.page_number);
-      });
+      await this.db.transaction(
+        async (tx) => {
+          if (!(await this.pieceExistsTx(tx, row.piece_id))) return;
+          if (valid) {
+            await tx.execute(
+              "UPDATE dbo.piece_preview_pages SET state = N'ready' WHERE piece_id = @p0 AND page_number = @p1;",
+              [row.piece_id, row.page_number],
+            );
+          } else {
+            await tx.execute(
+              "DELETE FROM dbo.piece_preview_pages WHERE piece_id = @p0 AND page_number = @p1;",
+              [row.piece_id, row.page_number],
+            );
+          }
+        },
+        { signal: this.signal },
+      );
     }
-    for (const job of this.db
-      .prepare(
-        "SELECT * FROM piece_preview_jobs WHERE status IN ('queued','running')",
-      )
-      .all() as Job[]) {
+    const jobs = await this.db.query<Job>(
+      `SELECT id, piece_id, expected_pages_json, target_paths_json, is_initial_job, status, attempts
+       FROM dbo.piece_preview_jobs
+       WHERE status IN (N'queued', N'running');`,
+      [],
+      this.signal,
+    );
+    for (const job of jobs) {
       const pages = JSON.parse(job.expected_pages_json) as number[];
       const paths = JSON.parse(job.target_paths_json) as string[];
       const valid = await Promise.all(
@@ -209,68 +269,71 @@ export class PreviewService {
             (await validImage(await this.media.path(paths[i]!), true, this.signal)),
         ),
       );
-      immediate(this.db, () => {
-        if (!this.jobExists(job)) return;
-        pages.forEach((page, i) => {
-          if (valid[i]) this.ready(job.piece_id, page, paths[i]!);
-        });
-        this.db
-          .prepare(
-            "UPDATE piece_preview_jobs SET status=?,error=?,updated_at=? WHERE id=?",
-          )
-          .run(
-            valid.every(Boolean)
-              ? "ready"
-              : job.attempts >= 3
-                ? "failed"
-                : "queued",
-            valid.every(Boolean) ? null : "Recovering missing or invalid pages",
-            now(),
-            job.id,
+      await this.db.transaction(
+        async (tx) => {
+          if (!(await this.jobExistsTx(tx, job))) return;
+          for (let i = 0; i < pages.length; i++) {
+            if (valid[i]) await this.readyTx(tx, job.piece_id, pages[i]!, paths[i]!);
+          }
+          await tx.execute(
+            "UPDATE dbo.piece_preview_jobs SET status = @p0, error = @p1, updated_at = @p2 WHERE id = @p3;",
+            [
+              valid.every(Boolean)
+                ? "ready"
+                : job.attempts >= 3
+                  ? "failed"
+                  : "queued",
+              valid.every(Boolean) ? null : "Recovering missing or invalid pages",
+              now(),
+              job.id,
+            ],
           );
-      });
+        },
+        { signal: this.signal },
+      );
     }
-    for (const piece of this.db
-      .prepare("SELECT * FROM pieces WHERE file_type IN ('pdf','image')")
-      .all() as Piece[])
-      await this.recompute(piece);
+    const pieces = await this.db.query<Piece>(
+      "SELECT * FROM dbo.pieces WHERE file_type IN (N'pdf', N'image');",
+      [],
+      this.signal,
+    );
+    for (const piece of pieces) await this.recompute(piece);
     // Ordered after jobs and initial-readiness reconciliation.
     await this.media.cleanupIncomplete();
     await this.media.sweep();
-  }
-  private ready(id: string, page: number, path: string) {
-    this.db
-      .prepare(
-        "INSERT INTO piece_preview_pages VALUES(?,?,?,'ready') ON CONFLICT(piece_id,page_number) DO UPDATE SET relative_path=excluded.relative_path,state='ready'",
-      )
-      .run(id, page, path);
   }
   async runNext() {
     return this.exclusive(() => this.runNextExclusive());
   }
   private async runNextExclusive() {
-    const job = immediate(this.db, () => {
-      const row = this.db
-        .prepare(
-          "SELECT * FROM piece_preview_jobs WHERE status='queued' ORDER BY updated_at LIMIT 1",
-        )
-        .get() as Job | undefined;
-      if (row)
-        this.db
-          .prepare(
-            "UPDATE piece_preview_jobs SET status='running',attempts=attempts+1,updated_at=? WHERE id=?",
-          )
-          .run(now(), row.id);
-      return row;
-    });
+    const job = await this.db.transaction(
+      async (tx) => {
+        const row = await tx.queryOne<Job>(
+          `SELECT TOP 1 id, piece_id, expected_pages_json, target_paths_json, is_initial_job, status, attempts
+           FROM dbo.piece_preview_jobs WITH (UPDLOCK, ROWLOCK)
+           WHERE status = N'queued'
+           ORDER BY updated_at;`,
+        );
+        if (row) {
+          await tx.execute(
+            "UPDATE dbo.piece_preview_jobs SET status = N'running', attempts = attempts + 1, updated_at = @p0 WHERE id = @p1;",
+            [now(), row.id],
+          );
+        }
+        return row;
+      },
+      { signal: this.signal },
+    );
     if (!job) return false;
     await this.render(job);
     return true;
   }
   private async render(job: Job) {
-    const piece = this.db
-      .prepare("SELECT * FROM pieces WHERE id=?")
-      .get(job.piece_id) as Piece;
+    const piece = await this.db.queryOne<Piece>(
+      "SELECT * FROM dbo.pieces WHERE id = @p0;",
+      [job.piece_id],
+      this.signal,
+    );
     if (!piece) return;
     const pages = JSON.parse(job.expected_pages_json) as number[],
       paths = JSON.parse(job.target_paths_json) as string[];
@@ -278,14 +341,16 @@ export class PreviewService {
       `sheet-previews/${piece.id}/.staging-${job.id}`,
     );
     try {
-      const asset = this.db
-        .prepare(
-          "SELECT relative_path FROM media_assets WHERE id=? AND state='ready'",
-        )
-        .get(piece.sheet_asset_id) as { relative_path: string } | undefined;
+      const asset = piece.sheet_asset_id
+        ? await this.db.queryOne<{ relative_path: string }>(
+            "SELECT relative_path FROM dbo.media_assets WHERE id = @p0 AND state = N'ready';",
+            [piece.sheet_asset_id],
+            this.signal,
+          )
+        : undefined;
       if (!asset) throw new Error("Missing sheet");
       const source = await this.media.path(asset.relative_path);
-      if (!this.jobExists(job)) return;
+      if (!(await this.jobExists(job))) return;
       await this.io.mkdir(staging, { recursive: true });
       for (const [i, page] of pages.entries()) {
         if (paths[i] !== this.target(piece.id, page))
@@ -293,7 +358,7 @@ export class PreviewService {
         const target = await this.media.path(paths[i]!);
         // Adopt a file published before a crash without re-rendering it.
         if (await validImage(target, true, this.signal)) continue;
-        if (!this.jobExists(job)) return;
+        if (!(await this.jobExists(job))) return;
         const output = join(staging, `page-${page}.png`);
         if (piece.file_type === "pdf")
           await runProcess(
@@ -330,9 +395,9 @@ export class PreviewService {
         } finally {
           await h.close();
         }
-        if (!this.jobExists(job)) return;
+        if (!(await this.jobExists(job))) return;
         await this.io.mkdir(dirname(target), { recursive: true });
-        if (!this.jobExists(job)) return;
+        if (!(await this.jobExists(job))) return;
         await this.io.rename(output, target);
         await this.io.syncDir(dirname(target));
       }
@@ -352,40 +417,46 @@ export class PreviewService {
             ),
           )
         ).every(Boolean);
-      immediate(this.db, () => {
-        if (!this.jobExists(job)) return;
-        pages.forEach((page, i) => this.ready(piece.id, page, paths[i]!));
-        this.db
-          .prepare(
-            "UPDATE piece_preview_jobs SET status='ready',error=NULL,updated_at=? WHERE id=?",
-          )
-          .run(now(), job.id);
-        if (initialValid)
-          this.db
-            .prepare(
-              "UPDATE pieces SET preview_status='initial_ready' WHERE id=?",
-            )
-            .run(piece.id);
-      });
+      await this.db.transaction(
+        async (tx) => {
+          if (!(await this.jobExistsTx(tx, job))) return;
+          for (let i = 0; i < pages.length; i++) {
+            await this.readyTx(tx, piece.id, pages[i]!, paths[i]!);
+          }
+          await tx.execute(
+            "UPDATE dbo.piece_preview_jobs SET status = N'ready', error = NULL, updated_at = @p0 WHERE id = @p1;",
+            [now(), job.id],
+          );
+          if (initialValid) {
+            await tx.execute(
+              "UPDATE dbo.pieces SET preview_status = N'initial_ready' WHERE id = @p0;",
+              [piece.id],
+            );
+          }
+        },
+        { signal: this.signal },
+      );
     } catch (e) {
       if (this.signal?.aborted) throw e;
       const failed = job.attempts + 1 >= 3;
-      const retained = immediate(this.db, () => {
-        if (!this.jobExists(job)) return false;
-        this.db
-          .prepare(
-            "UPDATE piece_preview_jobs SET status=?,error=?,updated_at=? WHERE id=?",
-          )
-          .run(failed ? "failed" : "queued", String(e), now(), job.id);
-        return true;
-      });
+      const retained = await this.db.transaction(
+        async (tx) => {
+          if (!(await this.jobExistsTx(tx, job))) return false;
+          await tx.execute(
+            "UPDATE dbo.piece_preview_jobs SET status = @p0, error = @p1, updated_at = @p2 WHERE id = @p3;",
+            [failed ? "failed" : "queued", String(e), now(), job.id],
+          );
+          return true;
+        },
+        { signal: this.signal },
+      );
       if (retained && job.is_initial_job && failed) await this.recompute(piece);
     } finally {
       if (!this.signal?.aborted) {
         await this.io.rm(staging, { recursive: true, force: true });
         // A delete may race an awaited mkdir/rename. The renderer owns the last
         // cleanup after its filesystem work settles, without delaying deletion.
-        if (!this.pieceExists(piece.id)) {
+        if (!(await this.pieceExists(piece.id))) {
           await this.io.rm(dirname(staging), { recursive: true, force: true, maxRetries: 3 });
           await this.io.syncDir(dirname(dirname(staging)));
         }
@@ -400,27 +471,32 @@ export class PreviewService {
     for (const p of pages)
       if (!(await this.validPage(piece.id, p))) missing.push(p);
     if (missing.length) {
-      const job = immediate(this.db, () => {
-        if (!this.pieceExists(piece.id)) return undefined;
-        const id = this.enqueue(piece, missing, false);
-        if (!id) return undefined;
-        const row = this.db
-          .prepare("SELECT * FROM piece_preview_jobs WHERE id=?")
-          .get(id) as Job | undefined;
-        if (!row) return undefined;
-        this.db
-          .prepare(
-            "UPDATE piece_preview_jobs SET status='running',attempts=attempts+1 WHERE id=?",
-          )
-          .run(id);
-        return row;
-      });
+      const job = await this.db.transaction(
+        async (tx) => {
+          if (!(await this.pieceExistsTx(tx, piece.id))) return undefined;
+          const id = await this.enqueueTx(tx, piece, missing, false);
+          if (!id) return undefined;
+          const row = await tx.queryOne<Job>(
+            `SELECT id, piece_id, expected_pages_json, target_paths_json, is_initial_job, status, attempts
+             FROM dbo.piece_preview_jobs WITH (UPDLOCK, HOLDLOCK)
+             WHERE id = @p0;`,
+            [id],
+          );
+          if (!row) return undefined;
+          await tx.execute(
+            "UPDATE dbo.piece_preview_jobs SET status = N'running', attempts = attempts + 1 WHERE id = @p0;",
+            [id],
+          );
+          return row;
+        },
+        { signal: this.signal },
+      );
       if (!job) return false;
       await this.render(job);
     }
     const valid = (
       await Promise.all(pages.map((p) => this.validPage(piece.id, p)))
     ).every(Boolean);
-    return this.pieceExists(piece.id) && valid;
+    return (await this.pieceExists(piece.id)) && valid;
   }
 }

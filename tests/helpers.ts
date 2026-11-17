@@ -11,6 +11,7 @@ import {
   type Telemetry,
   type Analysis,
 } from "../shared/types.js";
+import { provisionTestDatabase } from "./db-provision.js";
 export const xml = Buffer.from(
   '<score-partwise version="4.0"><work><work-title>Study</work-title></work><part-list><score-part id="P1"><part-name>Piano</part-name></score-part></part-list><part id="P1"><measure number="1"><attributes><divisions>1</divisions><key><fifths>0</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes><note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><type>whole</type></note></measure></part></score-partwise>',
 );
@@ -39,26 +40,39 @@ export const analysis: Analysis = {
 };
 export async function fixture() {
   const dir = await mkdtemp(join(tmpdir(), "cadence-acceptance-"));
-  const db = openDb(join(dir, "db/app.db")),
-    media = new MediaStore(db, dir);
-  await media.init();
-  const previews = new PreviewService(db, media),
-    piano = new PianoService(db, media, previews),
-    takes = new TakeService(db, media);
-  return {
-    dir,
-    db,
-    media,
-    previews,
-    piano,
-    takes,
-    piece: () =>
-      piano.create("Study", { filename: "score.musicxml", data: xml }),
-    close: async () => {
-      if (db.open) db.close();
-      await rm(dir, { recursive: true, force: true });
-    },
-  };
+  const provisioned = await provisionTestDatabase();
+  try {
+    const db = await openDb(provisioned.dbConfig);
+    const media = new MediaStore(db, dir);
+    await media.init();
+    const previews = new PreviewService(db, media),
+      piano = new PianoService(db, media, previews),
+      takes = new TakeService(db, media);
+    return {
+      dir,
+      db,
+      dbConfig: provisioned.dbConfig,
+      database: provisioned.database,
+      media,
+      previews,
+      piano,
+      takes,
+      piece: () =>
+        piano.create("Study", { filename: "score.musicxml", data: xml }),
+      close: async () => {
+        try {
+          if (db.open) await db.close();
+        } finally {
+          await provisioned.cleanup();
+          await rm(dir, { recursive: true, force: true });
+        }
+      },
+    };
+  } catch (err) {
+    await provisioned.cleanup().catch(() => {});
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+    throw err;
+  }
 }
 export function pdf(count: number) {
   const objects = [

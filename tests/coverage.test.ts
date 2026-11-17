@@ -239,14 +239,16 @@ it.each([
     const piece = await f.piece();
     let input = passage;
     if (kind === "empty_xml")
-      f.db
-        .prepare("UPDATE pieces SET total_measures=0 WHERE id=?")
-        .run(piece.id);
+      await f.db.execute(
+        "UPDATE dbo.pieces SET total_measures = 0 WHERE id = @p0;",
+        [piece.id],
+      );
     if (kind === "missing_bounds") input = { ...passage, passageLabel: "Coda" };
     if (kind.includes("pdf")) {
-      f.db
-        .prepare("UPDATE pieces SET file_type='pdf',page_count=? WHERE id=?")
-        .run(kind === "unmapped_large_pdf" ? 6 : 2, piece.id);
+      await f.db.execute(
+        "UPDATE dbo.pieces SET file_type = N'pdf', page_count = @p0 WHERE id = @p1;",
+        [kind === "unmapped_large_pdf" ? 6 : 2, piece.id],
+      );
       if (kind !== "failed_full_pdf")
         input = { ...passage, passageLabel: "Coda" };
     }
@@ -258,7 +260,11 @@ it.each([
     );
     const system = await buildApp({
       db: f.db,
-      cfg: { ...config({ CADENCE_DATA_DIR: f.dir }), python: fake },
+      cfg: config(process.env, {
+        dataDir: f.dir,
+        db: f.dbConfig,
+        python: fake,
+      }),
       workers: false,
       probeProviders: false,
     });
@@ -311,7 +317,11 @@ it("zero providers fails teacher explicitly while optional teacher failure prese
   );
   const system = await buildApp({
     db: f.db,
-    cfg: { ...config({ CADENCE_DATA_DIR: f.dir }), python: fake },
+    cfg: config(process.env, {
+      dataDir: f.dir,
+      db: f.dbConfig,
+      python: fake,
+    }),
     workers: false,
     probeProviders: false,
   });
@@ -326,7 +336,7 @@ it("zero providers fails teacher explicitly while optional teacher failure prese
   expect(r.json().error).toContain("No configured");
   const take = await system.takes.upload(p.id, "midi", midi, passage);
   await system.takeWorker.tick();
-  expect(system.takes.get(take.id)?.analysis_status).toBe("succeeded");
+  expect((await system.takes.get(take.id))?.analysis_status).toBe("succeeded");
 });
 it("same pitch range with different notes cannot masquerade as score accuracy in either endpoint", async () => {
   const f = await fixture();
@@ -368,9 +378,10 @@ it("same pitch range with different notes cannot masquerade as score accuracy in
   ]);
   const system = await buildApp({
     db: f.db,
-    cfg: config({
-      CADENCE_DATA_DIR: f.dir,
-      CADENCE_PYTHON_BIN: config().python,
+    cfg: config(process.env, {
+      dataDir: f.dir,
+      db: f.dbConfig,
+      python: config().python,
     }),
     workers: false,
     probeProviders: false,
@@ -409,11 +420,10 @@ it("same pitch range with different notes cannot masquerade as score accuracy in
   expect(result.analysis_status).toBe("succeeded");
   expect(result.score_coverage).toBe("full_musicxml");
   expect(JSON.parse(result.telemetry_json).pitchMatchRate).toBeLessThan(0.7);
-  const consultation = f.db
-    .prepare(
-      "SELECT result_json FROM teacher_requests WHERE piece_id=? ORDER BY created_at DESC LIMIT 1",
-    )
-    .get(p.id) as any;
+  const consultation = (await f.db.queryOne(
+    "SELECT TOP 1 result_json FROM dbo.teacher_requests WHERE piece_id = @p0 ORDER BY created_at DESC;",
+    [p.id],
+  )) as any;
   expect(JSON.parse(consultation.result_json).observations[0].text).not.toBe(
     "Pitch accuracy is 100%",
   );

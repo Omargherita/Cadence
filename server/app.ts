@@ -11,8 +11,20 @@ import { z } from "zod";
 import { DateTime } from "luxon";
 import { passageSchema, categories } from "../shared/types.js";
 import { config, loadDesktopRuntimeEnv, validateSqliteBindingPath, type Config } from "./config.js";
-import { openDb, type Db } from "./db/index.js";
-import { acquireRuntimeLock, assertSignalOwned, RuntimeLockError } from "./runtime-lock.js";
+import {
+  acquireDbRuntimeLock,
+  openDb,
+  runMigrations,
+  TAKE_COLUMNS,
+  type Db,
+  type DbRuntimeLock,
+} from "./db/index.js";
+import {
+  acquireRuntimeLock,
+  assertSignalOwned,
+  RuntimeLockError,
+  type RuntimeLock,
+} from "./runtime-lock.js";
 import { createProviders } from "./providers/index.js";
 import { taskInput, saveTask, type Task } from "./features/tasks/service.js";
 import {
@@ -32,6 +44,7 @@ export const retiringWorker = `self.addEventListener('install',event=>event.wait
 self.addEventListener('activate',event=>event.waitUntil((async()=>{await Promise.all((await caches.keys()).map(key=>caches.delete(key)));await self.registration.unregister();await self.clients.claim();const clients=await self.clients.matchAll({type:'window',includeUncontrolled:true});await Promise.all(clients.map(client=>client.navigate(client.url)));})()));`;
 const noStore = "no-store, no-cache, must-revalidate";
 const idParam = z.object({ id: z.string().uuid() });
+const takeColumnsSql = TAKE_COLUMNS.join(", ");
 export interface BuildOptions {
   cfg?: Config;
   env?: NodeJS.ProcessEnv;
@@ -55,33 +68,40 @@ export async function buildApp(options: BuildOptions = {}) {
   const expectedBuf = desktopToken === undefined
     ? undefined : Buffer.from(desktopToken, "utf8");
   validateSqliteBindingPath(cfg.sqliteBindingPath);
+
   let ownedDb: Db | undefined;
   let initializedApp: FastifyInstance | undefined;
+  let lock: RuntimeLock | undefined;
+  let dbLock: DbRuntimeLock | undefined;
   let lockLost = false;
   let shuttingDown = false;
   const timers: NodeJS.Timeout[] = [];
   const inFlight = new Set<Promise<unknown>>();
-  const lock = options.runtimeLock === false
-    ? undefined
-    : await acquireRuntimeLock(cfg.dataDir, {
-      onLost() {
-        lockLost = true;
-        timers.forEach(clearInterval);
-        try {
-          if (ownedDb?.open) ownedDb.close();
-        } finally {
-          try {
-            options.onLockLost?.();
-          } finally {
-            if (initializedApp) void initializedApp.close().catch(() => {});
-          }
-        }
-      },
-    });
   const activeRequests = new Set<FastifyRequest>();
   let cleanupPromise: Promise<void> | undefined;
   let socketReaper: NodeJS.Timeout | undefined;
   let socketForceTimer: NodeJS.Timeout | undefined;
+  const ownershipController = new AbortController();
+  const ownershipSignal = ownershipController.signal;
+
+  const handleLockLost = (reason = "Runtime lock lost") => {
+    if (lockLost) return;
+    lockLost = true;
+    timers.forEach(clearInterval);
+    if (!ownershipController.signal.aborted) {
+      ownershipController.abort(new RuntimeLockError(reason));
+    }
+    try {
+      if (ownedDb?.open) void ownedDb.close().catch(() => {});
+    } finally {
+      try {
+        options.onLockLost?.();
+      } finally {
+        if (initializedApp) void initializedApp.close().catch(() => {});
+      }
+    }
+  };
+
   const cleanup = () => {
     shuttingDown = true;
     if (socketReaper) clearInterval(socketReaper);
@@ -90,28 +110,115 @@ export async function buildApp(options: BuildOptions = {}) {
       timers.forEach(clearInterval);
       while (inFlight.size > 0) await Promise.allSettled([...inFlight]);
       try {
-        if (ownedDb?.open) ownedDb.close();
+        if (ownedDb) await ownedDb.close().catch(() => {});
       } finally {
-        await lock?.release();
+        await Promise.allSettled([
+          dbLock?.release(),
+          lock?.release(),
+        ]);
       }
     })();
   };
+
+  const isOwned = () =>
+    !lockLost &&
+    !ownershipSignal.aborted &&
+    (lock === undefined || lock.held) &&
+    (dbLock === undefined || dbLock.held);
+  const assertOwned = () => {
+    assertSignalOwned(ownershipSignal);
+    if (!isOwned()) throw new RuntimeLockError("Runtime lock lost");
+  };
+
   try {
+    if (options.runtimeLock !== false) {
+      lock = await acquireRuntimeLock(cfg.dataDir, {
+        onLost: () => handleLockLost(`Runtime lock lost for ${cfg.dataDir}`),
+      });
+    }
+
     if (lstatSync(join(cfg.dataDir, ".restore-in-progress"), { throwIfNoEntry: false }))
       throw new Error("Incomplete restore: .restore-in-progress exists; recover prior state before starting Cadence");
-    const dbPath = join(cfg.dataDir, "db/app.db");
-    if (!options.db && !existsSync(dbPath))
-      await assertMediaRecoverySafe(cfg.dataDir, undefined, lock?.signal);
-    if (lockLost) throw new RuntimeLockError("Runtime lock lost during startup");
-    const db = options.db ?? (ownedDb = openDb(
-      dbPath,
-      cfg.sqliteBindingPath ? { nativeBinding: cfg.sqliteBindingPath } : undefined,
-    ));
-    const assertOwned = () => {
-      assertSignalOwned(lock?.signal);
-      if (lockLost || (lock && !lock.held))
-        throw new RuntimeLockError("Runtime lock lost");
-    };
+
+    if (options.runtimeLock !== false) {
+      dbLock = await acquireDbRuntimeLock(cfg.db, {
+        onLost: () => handleLockLost(`SQL Server runtime lock lost for ${cfg.db.database}`),
+      });
+    }
+    if (!isOwned()) throw new RuntimeLockError("Runtime lock lost during startup");
+
+    let db: Db;
+    if (options.db) {
+      db = options.db;
+      const restoreObj = await db.queryOne<{ restoreObj: number | null }>(
+        "SELECT OBJECT_ID(N'dbo.restore_state', N'U') AS restoreObj;",
+        [],
+        ownershipSignal,
+      );
+      if (restoreObj?.restoreObj != null) {
+        const restoreRow = await db.queryOne<{ pending_generation: string | null }>(
+          "SELECT pending_generation FROM dbo.restore_state WHERE id = 1;",
+          [],
+          ownershipSignal,
+        );
+        if (restoreRow?.pending_generation !== null && restoreRow?.pending_generation !== undefined) {
+          throw new Error(
+            `Database restore fence active (pending_generation=${restoreRow.pending_generation})`,
+          );
+        }
+      }
+    } else {
+      ownedDb = await openDb(cfg.db, {
+        skipMigrations: true,
+        onPoolError: (err) => {
+          initializedApp?.log.error(err);
+        },
+      });
+      const objCheck = await ownedDb.queryOne<{
+        migObj: number | null;
+        restoreObj: number | null;
+      }>(
+        "SELECT OBJECT_ID(N'dbo.schema_migrations', N'U') AS migObj, OBJECT_ID(N'dbo.restore_state', N'U') AS restoreObj;",
+        [],
+        ownershipSignal,
+      );
+      if (!objCheck || objCheck.migObj == null) {
+        await assertMediaRecoverySafe(cfg.dataDir, undefined, ownershipSignal);
+      }
+      if (objCheck?.restoreObj != null) {
+        const preMigRestore = await ownedDb.queryOne<{ pending_generation: string | null }>(
+          "SELECT pending_generation FROM dbo.restore_state WHERE id = 1;",
+          [],
+          ownershipSignal,
+        );
+        if (
+          preMigRestore?.pending_generation !== null &&
+          preMigRestore?.pending_generation !== undefined
+        ) {
+          throw new Error(
+            `Database restore fence active (pending_generation=${preMigRestore.pending_generation})`,
+          );
+        }
+      }
+      assertOwned();
+      await runMigrations(ownedDb, { signal: ownershipSignal });
+      const postMigRestore = await ownedDb.queryOne<{ pending_generation: string | null }>(
+        "SELECT pending_generation FROM dbo.restore_state WHERE id = 1;",
+        [],
+        ownershipSignal,
+      );
+      if (
+        postMigRestore?.pending_generation !== null &&
+        postMigRestore?.pending_generation !== undefined
+      ) {
+        throw new Error(
+          `Database restore fence active (pending_generation=${postMigRestore.pending_generation})`,
+        );
+      }
+      db = ownedDb;
+    }
+
+    assertOwned();
     const app = Fastify({ logger: true, bodyLimit: 30_000_000 });
     initializedApp = app;
     app.addHook("preClose", async () => {
@@ -153,7 +260,7 @@ export async function buildApp(options: BuildOptions = {}) {
     app.addHook("onClose", cleanup);
     // Runs before parsing, multipart consumption, static dispatch, or any handler.
     app.addHook("onRequest", async (request, reply) => {
-      if (lockLost || (lock && !lock.held))
+      if (!isOwned())
         return reply.code(503).send({ error: "Runtime lock lost" });
       if (shuttingDown)
         return reply.code(503).send({ error: "Server shutting down" });
@@ -205,7 +312,7 @@ export async function buildApp(options: BuildOptions = {}) {
       }
     });
     app.addHook("preHandler", async (_request, reply) => {
-      if (lockLost || (lock && !lock.held))
+      if (!isOwned())
         return reply.code(503).send({ error: "Runtime lock lost" });
     });
     app.addHook("onSend", async (request, reply, payload) => {
@@ -224,23 +331,23 @@ export async function buildApp(options: BuildOptions = {}) {
         parts: 13,
       },
     });
-    const media = new MediaStore(db, cfg.dataDir, lock?.signal);
+    const media = new MediaStore(db, cfg.dataDir, ownershipSignal);
     await media.init();
-    const previews = new PreviewService(db, media, lock?.signal);
+    const previews = new PreviewService(db, media, ownershipSignal);
     // Reconcile and sweep fully before HTTP readiness or take worker recovery.
     await previews.reconcile();
     const providers = createProviders(env);
     if (options.probeProviders !== false)
-      await Promise.all(providers.map((p) => p.probe(lock?.signal)));
-    const reports = new ReportService(db, providers, cfg.tz, lock?.signal, options.onReportReady),
-      piano = new PianoService(db, media, previews, lock?.signal),
-      takes = new TakeService(db, media, lock?.signal),
-      teacher = new TeacherService(db, media, previews, providers, lock?.signal);
+      await Promise.all(providers.map((p) => p.probe(ownershipSignal)));
+    const reports = new ReportService(db, providers, cfg.tz, ownershipSignal, options.onReportReady),
+      piano = new PianoService(db, media, previews, ownershipSignal),
+      takes = new TakeService(db, media, ownershipSignal),
+      teacher = new TeacherService(db, media, previews, providers, ownershipSignal);
     await teacher.init();
-    const takeWorker = new TakeWorker(db, cfg, media, previews, takes, teacher, lock?.signal);
-    takeWorker.recover();
+    const takeWorker = new TakeWorker(db, cfg, media, previews, takes, teacher, ownershipSignal);
+    await takeWorker.recover();
     app.setErrorHandler((error, request, reply) => {
-      if (lockLost || (lock && !lock.held) || error instanceof RuntimeLockError)
+      if (!isOwned() || error instanceof RuntimeLockError)
         return reply.code(503).send({ error: "Runtime lock lost" });
       const { statusCode, message } = classifyHttpError(error);
       request.log.error(error);
@@ -258,27 +365,27 @@ export async function buildApp(options: BuildOptions = {}) {
       providers.map((p) => ({ name: p.name, ...p.readiness })),
     );
     app.get("/api/v2/tasks", async () =>
-      db.prepare("SELECT * FROM tasks ORDER BY created_at").all(),
+      db.query("SELECT * FROM dbo.tasks ORDER BY created_at;", [], ownershipSignal),
     );
     app.post("/api/v2/tasks", async (req, reply) => {
       const task = taskInput.parse(req.body);
       assertOwned();
-      return reply.code(201).send(saveTask(db, task, undefined, cfg.tz));
+      return reply.code(201).send(await saveTask(db, task, undefined, cfg.tz, ownershipSignal));
     });
     app.put("/api/v2/tasks/:id", async (req, reply) => {
       const { id } = idParam.parse(req.params);
-      if (!db.prepare("SELECT 1 FROM tasks WHERE id=?").get(id))
+      if (!(await db.queryOne("SELECT 1 AS present FROM dbo.tasks WHERE id = @p0;", [id], ownershipSignal)))
         return reply.code(404).send({ error: "Task not found" });
       const task = taskInput.parse(req.body);
       assertOwned();
-      return saveTask(db, task, id, cfg.tz);
+      return saveTask(db, task, id, cfg.tz, ownershipSignal);
     });
     app.get("/api/v2/weeks/current", async () => {
       const week = weekAt(DateTime.utc(), cfg.tz);
       assertOwned();
       return {
         weekStart: week.weekStart,
-        baseline: freezeBaseline(db, week.weekStart, cfg.tz),
+        baseline: await freezeBaseline(db, week.weekStart, cfg.tz, undefined, ownershipSignal),
       };
     });
     app.put("/api/v2/weeks/:week/baseline", async (req) => {
@@ -286,18 +393,19 @@ export async function buildApp(options: BuildOptions = {}) {
       const { taskIds } = z
         .object({ taskIds: z.array(z.string().uuid()).max(500) })
         .parse(req.body);
-      const selected = taskIds.map(
-        (id) =>
-          db
-            .prepare(
-              "SELECT * FROM tasks WHERE id=? AND finished=0 AND canceled_at IS NULL",
-            )
-            .get(id) as Task | undefined,
+      const selected = await Promise.all(
+        taskIds.map((id) =>
+          db.queryOne<Task>(
+            "SELECT * FROM dbo.tasks WHERE id = @p0 AND finished = 0 AND canceled_at IS NULL;",
+            [id],
+            ownershipSignal,
+          ),
+        ),
       );
       if (selected.some((t) => !t))
         throw new HttpError(400, "Baseline contains missing or ineligible task");
       assertOwned();
-      editFutureBaseline(db, week, selected as Task[], cfg.tz);
+      await editFutureBaseline(db, week, selected as Task[], cfg.tz, undefined, ownershipSignal);
       return { ok: true };
     });
     app.get("/api/v2/reports", async () => reports.inbox());
@@ -307,20 +415,20 @@ export async function buildApp(options: BuildOptions = {}) {
       if (bounds.start > DateTime.utc())
         throw new HttpError(400, "Cannot report a future week");
       assertOwned();
-      return reply.code(202).send({ id: reports.enqueue(weekStart, "manual") });
+      return reply.code(202).send({ id: await reports.enqueue(weekStart, "manual") });
     });
     app.post("/api/v2/reports/:id/read", async (req) => {
       const { id } = idParam.parse(req.params);
       assertOwned();
-      return { updated: reports.read(id) };
+      return { updated: await reports.read(id) };
     });
     app.get("/api/v2/pieces", async () =>
-      db.prepare("SELECT * FROM pieces ORDER BY created_at").all(),
+      db.query("SELECT * FROM dbo.pieces ORDER BY created_at;", [], ownershipSignal),
     );
     app.get(
       "/api/v2/pieces/:id",
       async (req, reply) =>
-        piano.get(idParam.parse(req.params).id) ??
+        (await piano.get(idParam.parse(req.params).id)) ??
         reply.code(404).send({ error: "Piece not found" }),
     );
     app.post("/api/v2/pieces", async (req, reply) => {
@@ -340,32 +448,32 @@ export async function buildApp(options: BuildOptions = {}) {
       return reply.code(201).send(piece);
     });
     app.get("/api/v2/pieces/:id/previews", async (req) =>
-      db
-        .prepare(
-          "SELECT * FROM piece_preview_pages WHERE piece_id=? ORDER BY page_number",
-        )
-        .all(idParam.parse(req.params).id),
+      db.query(
+        "SELECT * FROM dbo.piece_preview_pages WHERE piece_id = @p0 ORDER BY page_number;",
+        [idParam.parse(req.params).id],
+        ownershipSignal,
+      ),
     );
     app.post("/api/v2/pieces/:id/previews", async (req, reply) => {
-      const piece = piano.get(idParam.parse(req.params).id);
+      const piece = await piano.get(idParam.parse(req.params).id);
       if (!piece) return reply.code(404).send({ error: "Piece not found" });
       const { pages } = z
         .object({ pages: z.array(z.number().int().positive()).min(1).max(500) })
         .parse(req.body);
       assertOwned();
-      return { id: previews.enqueue(piece, pages, false) };
+      return { id: await previews.enqueue(piece, pages, false) };
     });
     app.post("/api/v2/pieces/:id/teacher", async (req, reply) => {
-      const piece = piano.get(idParam.parse(req.params).id);
+      const piece = await piano.get(idParam.parse(req.params).id);
       if (!piece) return reply.code(404).send({ error: "Piece not found" });
       return teacher.ask(piece, passageSchema.parse(req.body));
     });
     app.get("/api/v2/pieces/:id/points", async (req) =>
-      db
-        .prepare(
-          "SELECT * FROM improvement_points WHERE piece_id=? ORDER BY created_at",
-        )
-        .all(idParam.parse(req.params).id),
+      db.query(
+        "SELECT * FROM dbo.improvement_points WHERE piece_id = @p0 ORDER BY created_at;",
+        [idParam.parse(req.params).id],
+        ownershipSignal,
+      ),
     );
     const pointInput = z.object({
       text: z.string().trim().min(1).max(4000),
@@ -376,23 +484,26 @@ export async function buildApp(options: BuildOptions = {}) {
     });
     app.post("/api/v2/pieces/:id/points", async (req, reply) => {
       const { id } = idParam.parse(req.params);
-      if (!piano.get(id))
+      if (!(await piano.get(id)))
         return reply.code(404).send({ error: "Piece not found" });
       const point = pointInput.parse(req.body),
         pointId = randomUUID(),
         at = new Date().toISOString();
       assertOwned();
-      db.prepare(
-        "INSERT INTO improvement_points VALUES(?,?,?,?,?,?,1,NULL,?,?)",
-      ).run(
-        pointId,
-        id,
-        point.category,
-        point.facet,
-        point.text,
-        point.status,
-        at,
-        at,
+      await db.execute(
+        `INSERT INTO dbo.improvement_points (id, piece_id, category, facet, text, status, version, source_take_id, created_at, updated_at)
+         VALUES (@p0, @p1, @p2, @p3, @p4, @p5, 1, NULL, @p6, @p7);`,
+        [
+          pointId,
+          id,
+          point.category,
+          point.facet,
+          point.text,
+          point.status,
+          at,
+          at,
+        ],
+        ownershipSignal,
       );
       return reply.code(201).send({ id: pointId });
     });
@@ -402,11 +513,11 @@ export async function buildApp(options: BuildOptions = {}) {
       if (!point.version)
         return reply.code(400).send({ error: "Point version required" });
       assertOwned();
-      const result = db
-        .prepare(
-          "UPDATE improvement_points SET text=?,category=?,facet=?,status=?,version=version+1,updated_at=? WHERE id=? AND version=?",
-        )
-        .run(
+      const result = await db.execute(
+        `UPDATE dbo.improvement_points
+         SET text = @p0, category = @p1, facet = @p2, status = @p3, version = version + 1, updated_at = @p4
+         WHERE id = @p5 AND version = @p6;`,
+        [
           point.text,
           point.category,
           point.facet,
@@ -414,25 +525,28 @@ export async function buildApp(options: BuildOptions = {}) {
           new Date().toISOString(),
           id,
           point.version,
-        );
-      return result.changes
+        ],
+        ownershipSignal,
+      );
+      return result.rowsAffected
         ? { ok: true }
         : reply.code(409).send({ error: "Point changed; reload before editing" });
     });
     app.get("/api/v2/pieces/:id/practice", async (req) => {
       const { id } = idParam.parse(req.params);
-      return {
-        takes: db
-          .prepare(
-            "SELECT * FROM takes WHERE piece_id=? ORDER BY created_at DESC,take_number DESC",
-          )
-          .all(id),
-        consultations: db
-          .prepare(
-            "SELECT * FROM teacher_requests WHERE piece_id=? ORDER BY created_at DESC",
-          )
-          .all(id),
-      };
+      const [takesRows, consultations] = await Promise.all([
+        db.query(
+          `SELECT ${takeColumnsSql} FROM dbo.takes WHERE piece_id = @p0 ORDER BY created_at DESC, take_number DESC;`,
+          [id],
+          ownershipSignal,
+        ),
+        db.query(
+          "SELECT * FROM dbo.teacher_requests WHERE piece_id = @p0 ORDER BY created_at DESC;",
+          [id],
+          ownershipSignal,
+        ),
+      ]);
+      return { takes: takesRows, consultations };
     });
     app.delete("/api/v2/pieces/:id", async (req, reply) => {
       assertOwned();
@@ -440,13 +554,15 @@ export async function buildApp(options: BuildOptions = {}) {
       return reply.code(204).send();
     });
     app.get("/api/v2/pieces/:id/takes", async (req) =>
-      db
-        .prepare("SELECT * FROM takes WHERE piece_id=? ORDER BY take_number DESC")
-        .all(idParam.parse(req.params).id),
+      db.query(
+        `SELECT ${takeColumnsSql} FROM dbo.takes WHERE piece_id = @p0 ORDER BY take_number DESC;`,
+        [idParam.parse(req.params).id],
+        ownershipSignal,
+      ),
     );
     app.post("/api/v2/pieces/:id/takes", async (req, reply) => {
       const { id } = idParam.parse(req.params);
-      if (!piano.get(id))
+      if (!(await piano.get(id)))
         return reply.code(404).send({ error: "Piece not found" });
       const { fields, file } = await parseUpload(req);
       assertOwned();
@@ -481,7 +597,7 @@ export async function buildApp(options: BuildOptions = {}) {
     app.get(
       "/api/v2/takes/:id",
       async (req, reply) =>
-        takes.get(idParam.parse(req.params).id) ??
+        (await takes.get(idParam.parse(req.params).id)) ??
         reply.code(404).send({ error: "Take not found" }),
     );
     app.delete("/api/v2/takes/:id", async (req, reply) => {
@@ -490,12 +606,11 @@ export async function buildApp(options: BuildOptions = {}) {
       return reply.code(204).send();
     });
     app.get("/api/v2/media/:id", async (req, reply) => {
-      const row = db
-        .prepare(
-          "SELECT relative_path FROM media_assets WHERE id=? AND state='ready'",
-        )
-        .get(idParam.parse(req.params).id) as
-        { relative_path: string } | undefined;
+      const row = await db.queryOne<{ relative_path: string }>(
+        "SELECT relative_path FROM dbo.media_assets WHERE id = @p0 AND state = N'ready';",
+        [idParam.parse(req.params).id],
+        ownershipSignal,
+      );
       if (!row) return reply.code(404).send({ error: "Media not found" });
       const ext = extname(row.relative_path);
       reply.type(
@@ -547,14 +662,14 @@ export async function buildApp(options: BuildOptions = {}) {
       reportBusy = false,
       probeBusy = false;
     const track = (fn: () => Promise<unknown>) => {
-      if (lockLost || shuttingDown || (lock && !lock.held)) return;
+      if (!isOwned() || shuttingDown) return;
       const promise = fn()
         .catch((e) => app.log.error(e))
         .finally(() => inFlight.delete(promise));
       inFlight.add(promise);
     };
-    if (options.workers !== false && !lockLost && !shuttingDown) {
-      reports.schedule();
+    if (options.workers !== false && isOwned() && !shuttingDown) {
+      await reports.schedule();
       if (options.probeProviders !== false)
         timers.push(
           setInterval(() => {
@@ -562,7 +677,7 @@ export async function buildApp(options: BuildOptions = {}) {
               probeBusy = true;
               track(async () => {
                 try {
-                  await Promise.all(providers.map((p) => p.probe(lock?.signal)));
+                  await Promise.all(providers.map((p) => p.probe(ownershipSignal)));
                 } finally {
                   probeBusy = false;
                 }
@@ -591,7 +706,7 @@ export async function buildApp(options: BuildOptions = {}) {
             reportBusy = true;
             track(async () => {
               try {
-                reports.schedule();
+                await reports.schedule();
                 await reports.tick();
               } finally {
                 reportBusy = false;
@@ -601,7 +716,7 @@ export async function buildApp(options: BuildOptions = {}) {
         }, 5000),
       );
     }
-    if (lockLost) throw new RuntimeLockError("Runtime lock lost during startup");
+    if (!isOwned()) throw new RuntimeLockError("Runtime lock lost during startup");
     return {
       app,
       db,

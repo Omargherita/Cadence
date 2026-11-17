@@ -1,24 +1,31 @@
 import { watch } from "node:fs";
-import { afterEach, expect, it } from "vitest";
+import sql from "mssql";
+import { afterEach, expect, it, vi } from "vitest";
 import { mkdir, writeFile, access, readFile, mkdtemp, rm, readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { buildApp } from "../server/app.js";
-import { config } from "../server/config.js";
 import { dirname, join } from "node:path";
 import sharp from "sharp";
-import { validImage } from "../server/features/piano/previews.js";
+import { buildApp } from "../server/app.js";
+import { config } from "../server/config.js";
+import { openDb } from "../server/db/index.js";
+import { MediaStore } from "../server/features/piano/media-store.js";
+import { PreviewService, validImage } from "../server/features/piano/previews.js";
+import { PianoService } from "../server/features/piano/service.js";
 import { runProcess } from "../server/providers/process.js";
+import * as processModule from "../server/providers/process.js";
+import { provisionTestDatabase } from "./db-provision.js";
 import { fixture, pdf, midi, passage } from "./helpers.js";
 const clean: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
+  vi.restoreAllMocks();
   for (const fn of clean.splice(0).reverse()) await fn();
 });
 const png = () =>
   sharp({ create: { width: 8, height: 8, channels: 3, background: "#ffffff" } })
     .png()
     .toBuffer();
-const appOptions = (dataDir: string) => ({
-  cfg: config({ CADENCE_DATA_DIR: dataDir }),
+const appOptions = (dataDir: string, dbConfig: Awaited<ReturnType<typeof provisionTestDatabase>>["dbConfig"]) => ({
+  cfg: config(process.env, { dataDir, db: dbConfig }),
   workers: false,
   probeProviders: false,
 });
@@ -67,7 +74,7 @@ it.each(["jpeg", "webp"] as const)("converts %s sheet images to PNG previews", a
     data: await sharp(await png()).toFormat(format).toBuffer(),
   });
   await f.previews.runNext();
-  expect(f.piano.get(piece.id)!.preview_status).toBe("initial_ready");
+  expect((await f.piano.get(piece.id))!.preview_status).toBe("initial_ready");
   const path = await f.media.path(f.previews.target(piece.id, 1));
   expect(path.endsWith("page-1.png")).toBe(true);
   expect(await validImage(path, true)).toBe(true);
@@ -80,23 +87,40 @@ it.each(["jpeg", "webp"] as const)("converts %s sheet images to PNG previews", a
 it("initializes a fresh install without a database or media", async () => {
   const dir = await mkdtemp(join(tmpdir(), "cadence-fresh-"));
   clean.push(() => rm(dir, { recursive: true, force: true }));
-  const f = await buildApp(appOptions(dir));
+  const provisioned = await provisionTestDatabase();
+  clean.push(() => provisioned.cleanup());
+  const f = await buildApp(appOptions(dir, provisioned.dbConfig));
   clean.push(() => f.app.close());
-  await expect(access(join(dir, "db/app.db"))).resolves.toBeUndefined();
-  expect(f.db.prepare("SELECT COUNT(*) n FROM pieces").get()).toEqual({ n: 0 });
+  expect(
+    await f.db.queryOne<{ obj: number | null }>(
+      "SELECT OBJECT_ID(N'dbo.schema_migrations', N'U') AS obj;",
+    ),
+  ).toEqual({ obj: expect.any(Number) });
+  expect(await f.db.queryOne("SELECT COUNT(*) AS n FROM dbo.pieces;")).toEqual({ n: 0 });
 });
 it.each(["sheets/score.pdf", "takes/nested/take.mid", "sheet-previews/piece/page-1.png"])(
-  "refuses a missing database with durable %s without creating the DB or touching media",
+  "refuses an uninitialized database with durable %s without migrating or touching media",
   async (rel) => {
     const dir = await mkdtemp(join(tmpdir(), "cadence-missing-db-"));
     clean.push(() => rm(dir, { recursive: true, force: true }));
+    const provisioned = await provisionTestDatabase();
+    clean.push(() => provisioned.cleanup());
     const file = join(dir, "media", rel);
     await mkdir(dirname(file), { recursive: true });
     await writeFile(file, "durable media");
     const staging = join(dirname(file), ".staging-keep");
     await writeFile(staging, "staging");
-    await expect(buildApp(appOptions(dir))).rejects.toThrow(/missing database.*Restore the matching db\/app.db/);
-    await expect(access(join(dir, "db/app.db"))).rejects.toThrow();
+    await expect(buildApp(appOptions(dir, provisioned.dbConfig))).rejects.toThrow(/Media recovery refused: missing database/);
+    const checkDb = await openDb(provisioned.dbConfig, { skipMigrations: true });
+    try {
+      expect(
+        await checkDb.queryOne<{ obj: number | null }>(
+          "SELECT OBJECT_ID(N'dbo.schema_migrations', N'U') AS obj;",
+        ),
+      ).toEqual({ obj: null });
+    } finally {
+      await checkDb.close();
+    }
     expect(await readFile(file, "utf8")).toBe("durable media");
     expect(await readFile(staging, "utf8")).toBe("staging");
     await expect(access(join(dir, "media/.orphans"))).rejects.toThrow();
@@ -111,9 +135,19 @@ it("refuses to reconcile an empty database and preserves durable and staging med
     await mkdir(dirname(file), { recursive: true });
     await writeFile(file, rel);
   }
-  const before = f.db.serialize();
-  await expect(f.previews.reconcile()).rejects.toThrow(/empty database.*Restore the matching db\/app.db/);
-  expect(f.db.serialize()).toEqual(before);
+  const snapshotBefore = {
+    pieces: await f.db.query("SELECT * FROM dbo.pieces;"),
+    assets: await f.db.query("SELECT * FROM dbo.media_assets;"),
+    pages: await f.db.query("SELECT * FROM dbo.piece_preview_pages;"),
+    jobs: await f.db.query("SELECT * FROM dbo.piece_preview_jobs;"),
+  };
+  await expect(f.previews.reconcile()).rejects.toThrow(/empty database/);
+  expect({
+    pieces: await f.db.query("SELECT * FROM dbo.pieces;"),
+    assets: await f.db.query("SELECT * FROM dbo.media_assets;"),
+    pages: await f.db.query("SELECT * FROM dbo.piece_preview_pages;"),
+    jobs: await f.db.query("SELECT * FROM dbo.piece_preview_jobs;"),
+  }).toEqual(snapshotBefore);
   for (const rel of files)
     expect(await readFile(await f.media.path(rel), "utf8")).toBe(rel);
   await expect(access(join(f.media.root, ".orphans"))).rejects.toThrow();
@@ -135,30 +169,28 @@ it.each([1, 4])(
       filename: "score.pdf",
       data: pdf(5),
     });
-    f.db
-      .prepare(
-        "UPDATE piece_preview_jobs SET status='running',attempts=1 WHERE piece_id=?",
-      )
-      .run(piece.id);
+    await f.db.execute(
+      "UPDATE dbo.piece_preview_jobs SET status = N'running', attempts = 1 WHERE piece_id = @p0;",
+      [piece.id],
+    );
     for (let n = 1; n <= moved; n++) {
       const path = await f.media.path(f.previews.target(piece.id, n));
       await mkdir(dirname(path), { recursive: true });
       await writeFile(path, await png());
     }
     await f.previews.reconcile();
-    expect(f.piano.get(piece.id)!.preview_status).toBe(
+    expect((await f.piano.get(piece.id))!.preview_status).toBe(
       moved === 4 ? "initial_ready" : "pending",
     );
     expect(
-      f.db
-        .prepare(
-          "SELECT COUNT(*) n FROM piece_preview_pages WHERE piece_id=? AND state='ready'",
-        )
-        .get(piece.id),
+      await f.db.queryOne(
+        "SELECT COUNT(*) AS n FROM dbo.piece_preview_pages WHERE piece_id = @p0 AND state = N'ready';",
+        [piece.id],
+      ),
     ).toEqual({ n: moved });
     if (moved === 1) {
       await f.previews.runNext();
-      expect(f.piano.get(piece.id)!.preview_status).toBe("initial_ready");
+      expect((await f.piano.get(piece.id))!.preview_status).toBe("initial_ready");
     }
     const page = await f.media.path(f.previews.target(piece.id, 1));
     expect((await readFile(page)).subarray(0, 8)).toEqual(
@@ -176,30 +208,30 @@ it("serializes overlapping later-page jobs and preserves initial readiness on la
   await f.previews.runNext();
   expect(
     await Promise.all([
-      f.previews.ensurePages(f.piano.get(piece.id)!, [5]),
-      f.previews.ensurePages(f.piano.get(piece.id)!, [5, 6]),
+      f.previews.ensurePages((await f.piano.get(piece.id))!, [5]),
+      f.previews.ensurePages((await f.piano.get(piece.id))!, [5, 6]),
     ]),
   ).toEqual([true, true]);
-  const asset = f.db
-    .prepare("SELECT relative_path FROM media_assets WHERE id=?")
-    .get(piece.sheet_asset_id) as any;
+  const asset = (await f.db.queryOne(
+    "SELECT relative_path FROM dbo.media_assets WHERE id = @p0;",
+    [piece.sheet_asset_id],
+  )) as any;
   await writeFile(await f.media.path(asset.relative_path), "bad pdf");
-  const { rm } = await import("node:fs/promises");
   await rm(await f.media.path(f.previews.target(piece.id, 6)));
-  f.db
-    .prepare(
-      "DELETE FROM piece_preview_pages WHERE piece_id=? AND page_number=6",
-    )
-    .run(piece.id);
-  const job = f.previews.enqueue(f.piano.get(piece.id)!, [6]);
-  f.db.prepare("UPDATE piece_preview_jobs SET attempts=2 WHERE id=?").run(job);
+  await f.db.execute(
+    "DELETE FROM dbo.piece_preview_pages WHERE piece_id = @p0 AND page_number = 6;",
+    [piece.id],
+  );
+  const job = await f.previews.enqueue((await f.piano.get(piece.id))!, [6]);
+  await f.db.execute("UPDATE dbo.piece_preview_jobs SET attempts = 2 WHERE id = @p0;", [job]);
   await f.previews.runNext();
-  expect(f.piano.get(piece.id)!.preview_status).toBe("initial_ready");
+  expect((await f.piano.get(piece.id))!.preview_status).toBe("initial_ready");
   expect(
     (
-      f.db
-        .prepare("SELECT status FROM piece_preview_jobs WHERE id=?")
-        .get(job) as any
+      (await f.db.queryOne(
+        "SELECT status FROM dbo.piece_preview_jobs WHERE id = @p0;",
+        [job],
+      )) as any
     ).status,
   ).toBe("failed");
 });
@@ -211,7 +243,7 @@ it("rolls back failed media publication; sweep excludes active uploads and commi
       throw new Error("simulated DB failure");
     }),
   ).rejects.toThrow("DB failure");
-  expect(f.db.prepare("SELECT COUNT(*) n FROM media_assets").get()).toEqual({
+  expect(await f.db.queryOne("SELECT COUNT(*) AS n FROM dbo.media_assets;")).toEqual({
     n: 0,
   });
   const piece = await f.piano.create("Image", {
@@ -244,7 +276,218 @@ it("rolls back failed media publication; sweep excludes active uploads and commi
   expect(await readFile(join(quarantined, "sheets/orphan.pdf"), "utf8")).toBe("orphan score");
   await expect(access(target)).resolves.toBeUndefined();
   await expect(access(await f.media.path(active))).resolves.toBeUndefined();
-  expect(f.piano.get(piece.id)!.preview_status).toBe("initial_ready");
+  expect((await f.piano.get(piece.id))!.preview_status).toBe("initial_ready");
+});
+
+it("rolls back PianoService.putValidated on DB transaction failure and removes published sheet media", async () => {
+  const f = await fixture();
+  clean.push(f.close);
+  vi.spyOn(f.previews, "enqueueTx").mockRejectedValueOnce(
+    new Error("simulated preview enqueue failure"),
+  );
+  await expect(
+    f.piano.create("Rollback piece", { filename: "score.pdf", data: pdf(2) }),
+  ).rejects.toThrow("simulated preview enqueue failure");
+  expect(await f.db.queryOne("SELECT COUNT(*) AS n FROM dbo.pieces;")).toEqual({ n: 0 });
+  expect(await f.db.queryOne("SELECT COUNT(*) AS n FROM dbo.piece_score_measures;")).toEqual({ n: 0 });
+  expect(await f.db.queryOne("SELECT COUNT(*) AS n FROM dbo.piece_preview_jobs;")).toEqual({ n: 0 });
+  expect(await f.db.queryOne("SELECT COUNT(*) AS n FROM dbo.media_assets;")).toEqual({ n: 0 });
+  const sheetFiles = await readdir(join(f.media.root, "sheets"));
+  expect(sheetFiles).toEqual([]);
+});
+
+async function rcsiFixture() {
+  const dir = await mkdtemp(join(tmpdir(), "cadence-rcsi-"));
+  const provisioned = await provisionTestDatabase();
+  try {
+    const quotedDb = `[${provisioned.database.replace(/\]/g, "]]")}]`;
+    const adminPool = new sql.ConnectionPool({
+      server: provisioned.adminDbConfig.server,
+      port: provisioned.adminDbConfig.port,
+      database: "master",
+      user: provisioned.adminDbConfig.user,
+      password: provisioned.adminDbConfig.password,
+      connectionTimeout: provisioned.adminDbConfig.connectionTimeoutMs,
+      requestTimeout: provisioned.adminDbConfig.requestTimeoutMs,
+      options: {
+        encrypt: provisioned.adminDbConfig.encrypt,
+        trustServerCertificate: provisioned.adminDbConfig.trustServerCertificate,
+        appName: "cadence-test-rcsi",
+      },
+    });
+    adminPool.on("error", () => {});
+    await adminPool.connect();
+    try {
+      await adminPool
+        .request()
+        .batch(`ALTER DATABASE ${quotedDb} SET READ_COMMITTED_SNAPSHOT ON WITH ROLLBACK IMMEDIATE;`);
+    } finally {
+      await adminPool.close().catch(() => {});
+    }
+    const db = await openDb(provisioned.dbConfig);
+    const media = new MediaStore(db, dir);
+    await media.init();
+    return {
+      dir,
+      db,
+      media,
+      close: async () => {
+        try {
+          if (db.open) await db.close();
+        } finally {
+          await provisioned.cleanup();
+          await rm(dir, { recursive: true, force: true });
+        }
+      },
+    };
+  } catch (err) {
+    await provisioned.cleanup().catch(() => {});
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+it("preserves published media on MediaStore.put lost-COMMIT-ack when locking query sees state=ready", async () => {
+  const f = await rcsiFixture();
+  clean.push(f.close);
+  const rcsi = await f.db.queryOne<{ is_read_committed_snapshot_on: boolean | number }>(
+    "SELECT is_read_committed_snapshot_on FROM sys.databases WHERE name = DB_NAME();",
+  );
+  expect(Boolean(rcsi?.is_read_committed_snapshot_on)).toBe(true);
+
+  const realTx = f.db.transaction.bind(f.db);
+  vi.spyOn(f.db, "transaction").mockImplementationOnce(async (fn, opts) => {
+    await realTx(fn, opts);
+    throw new Error("simulated lost COMMIT ack");
+  });
+  await expect(
+    f.media.put("sheet", "png", await png(), async (tx, id) => id),
+  ).rejects.toThrow("simulated lost COMMIT ack");
+  const rows = await f.db.query<{ relative_path: string; state: string }>(
+    "SELECT relative_path, state FROM dbo.media_assets;",
+  );
+  expect(rows).toHaveLength(1);
+  expect(rows[0]!.state).toBe("ready");
+  await expect(access(await f.media.path(rows[0]!.relative_path))).resolves.toBeUndefined();
+});
+
+it("waits on in-flight commit under RCSI via WITH (UPDLOCK, HOLDLOCK) before MediaStore.put decides unlink vs preserve", async () => {
+  const f = await rcsiFixture();
+  clean.push(f.close);
+  const rcsi = await f.db.queryOne<{ is_read_committed_snapshot_on: boolean | number }>(
+    "SELECT is_read_committed_snapshot_on FROM sys.databases WHERE name = DB_NAME();",
+  );
+  expect(Boolean(rcsi?.is_read_committed_snapshot_on)).toBe(true);
+
+  let markReadyUpdateDone!: () => void;
+  const readyUpdateDone = new Promise<void>((resolve) => {
+    markReadyUpdateDone = resolve;
+  });
+  let releaseAllowCommit!: () => void;
+  const allowCommit = new Promise<void>((resolve) => {
+    releaseAllowCommit = resolve;
+  });
+  clean.push(async () => { releaseAllowCommit(); });
+
+  let markCommitFinished!: () => void;
+  const commitFinished = new Promise<void>((resolve) => {
+    markCommitFinished = resolve;
+  });
+  let markCatchTxStarted!: () => void;
+  const catchTxStarted = new Promise<void>((resolve) => {
+    markCatchTxStarted = resolve;
+  });
+  let catchTxResolved = false;
+
+  const realTx = f.db.transaction.bind(f.db);
+  const txSpy = vi.spyOn(f.db, "transaction");
+
+  // 1st transaction: hold an uncommitted SQL Server tx open after UPDATE ... state='ready'
+  // executes, wait for readyUpdateDone before throwing the simulated connection reset to
+  // MediaStore.put's caller, and hold the uncommitted row lock until allowCommit resolves.
+  txSpy.mockImplementationOnce(async (fn, opts) => {
+    const inFlight = realTx(async (tx) => {
+      const value = await fn(tx);
+      markReadyUpdateDone();
+      await allowCommit;
+      return value;
+    }, opts);
+    inFlight.then(() => markCommitFinished(), () => markCommitFinished());
+    await readyUpdateDone;
+    throw new Error("simulated connection reset during COMMIT");
+  });
+
+  // 2nd transaction (MediaStore.put's catch locking query): observe start & resolution.
+  txSpy.mockImplementationOnce(async (fn, opts) => {
+    const res = await realTx(async (tx) => {
+      markCatchTxStarted();
+      return fn(tx);
+    }, opts);
+    catchTxResolved = true;
+    return res;
+  });
+
+  const putAssertion = expect(
+    f.media.put("sheet", "png", await png(), async (tx, id) => id),
+  ).rejects.toThrow("simulated connection reset during COMMIT");
+
+  await Promise.race([
+    catchTxStarted,
+    putAssertion.then(() => {
+      throw new Error("MediaStore.put settled before catch locking transaction started");
+    }),
+  ]);
+  // Prove WITH (UPDLOCK, HOLDLOCK) genuinely blocks under READ_COMMITTED_SNAPSHOT ON
+  // while realTx still holds the uncommitted 'ready' row lock.
+  await new Promise((r) => setTimeout(r, 50));
+  expect(catchTxResolved).toBe(false);
+
+  releaseAllowCommit();
+  await putAssertion;
+  await commitFinished;
+  expect(catchTxResolved).toBe(true);
+
+  const rows = await f.db.query<{ relative_path: string; state: string }>(
+    "SELECT relative_path, state FROM dbo.media_assets;",
+  );
+  expect(rows).toHaveLength(1);
+  expect(rows[0]!.state).toBe("ready");
+  await expect(access(await f.media.path(rows[0]!.relative_path))).resolves.toBeUndefined();
+});
+
+it("aborts suspended filesystem/preview work immediately when DB runtime lock ownership signal aborts", async () => {
+  const f = await fixture();
+  clean.push(f.close);
+  const ownershipController = new AbortController();
+  const ownedMedia = new MediaStore(f.db, f.dir, ownershipController.signal);
+  const ownedPreviews = new PreviewService(f.db, ownedMedia, ownershipController.signal);
+  const ownedPiano = new PianoService(f.db, ownedMedia, ownedPreviews, ownershipController.signal);
+  const piece = await ownedPiano.create("Owned piece", {
+    filename: "score.pdf",
+    data: pdf(1),
+  });
+  let releaseProc!: () => void;
+  vi.spyOn(processModule, "runProcess").mockImplementationOnce(
+    (_cmd, _args, opts) =>
+      new Promise((_resolve, reject) => {
+        opts?.signal?.addEventListener(
+          "abort",
+          () => reject(opts.signal?.reason ?? new Error("aborted")),
+          { once: true },
+        );
+        releaseProc = () => reject(new Error("should have aborted"));
+      }),
+  );
+  const rendering = ownedPreviews.runNext();
+  await vi.waitFor(() => expect(releaseProc).toBeDefined(), { timeout: 3000 });
+  ownershipController.abort(new Error("SQL Server runtime lock lost"));
+  await expect(rendering).rejects.toThrow("SQL Server runtime lock lost");
+  expect(
+    await f.db.queryOne<{ status: string }>(
+      "SELECT status FROM dbo.piece_preview_jobs WHERE piece_id = @p0;",
+      [piece.id],
+    ),
+  ).toEqual({ status: "running" });
 });
 
 it("restricts media paths to valid media subtrees", async () => {
@@ -255,11 +498,14 @@ it("restricts media paths to valid media subtrees", async () => {
 });
 
 async function expectPieceRemoved(f: Awaited<ReturnType<typeof fixture>>, id: string) {
-  expect(f.piano.get(id)).toBeUndefined();
+  expect(await f.piano.get(id)).toBeUndefined();
   for (const table of ["piece_preview_pages", "piece_preview_jobs", "takes"])
-    expect(f.db.prepare(`SELECT COUNT(*) n FROM ${table} WHERE piece_id=?`).get(id))
-      .toEqual({ n: 0 });
-  expect(f.db.pragma("foreign_key_check")).toEqual([]);
+    expect(
+      await f.db.queryOne(
+        `SELECT COUNT(*) AS n FROM dbo.${table} WHERE piece_id = @p0;`,
+        [id],
+      ),
+    ).toEqual({ n: 0 });
   await expect(access(await f.media.path(`sheet-previews/${id}`)))
     .rejects.toMatchObject({ code: "ENOENT" });
 }
@@ -274,12 +520,13 @@ it("deletes rendered previews, sheets and takes immediately without a restart sw
   await f.previews.runNext();
   await expect(access(await f.media.path(f.previews.target(piece.id, 1))))
     .resolves.toBeUndefined();
-  const assets = f.db.prepare("SELECT relative_path FROM media_assets").all() as
-    { relative_path: string }[];
+  const assets = await f.db.query<{ relative_path: string }>(
+    "SELECT relative_path FROM dbo.media_assets;",
+  );
   expect(assets).toHaveLength(2);
   await f.piano.delete(piece.id);
   await expectPieceRemoved(f, piece.id);
-  expect(f.db.prepare("SELECT COUNT(*) n FROM media_assets").get()).toEqual({ n: 0 });
+  expect(await f.db.queryOne("SELECT COUNT(*) AS n FROM dbo.media_assets;")).toEqual({ n: 0 });
   for (const asset of assets)
     await expect(access(await f.media.path(asset.relative_path)))
       .rejects.toMatchObject({ code: "ENOENT" });
@@ -295,7 +542,10 @@ it.each(["runNext", "ensurePages"] as const)(
         filename: "score.pdf", data: pdf(1),
       });
       // Exercise the final-attempt catch path if deletion interrupts rendering.
-      f.db.prepare("UPDATE piece_preview_jobs SET attempts=2 WHERE piece_id=?").run(piece.id);
+      await f.db.execute(
+        "UPDATE dbo.piece_preview_jobs SET attempts = 2 WHERE piece_id = @p0;",
+        [piece.id],
+      );
       const dir = await f.media.path(`sheet-previews/${piece.id}`);
       await mkdir(dir, { recursive: true });
       let closeWatcher: () => void = () => {};
@@ -308,14 +558,7 @@ it.each(["runNext", "ensurePages"] as const)(
           const name = String(filename);
           if (phase === "staging" ? !name.startsWith(".staging-") : name !== "page-1.png") return;
           closeWatcher();
-          // delete() removes DB rows synchronously, before its first await.
-          try {
-            expect(f.db.prepare("SELECT status FROM piece_preview_jobs WHERE piece_id=? AND status='running'").get(piece.id))
-              .toEqual({ status: "running" });
-            f.piano.delete(piece.id).then(resolve, reject);
-          } catch (error) {
-            reject(error);
-          }
+          f.piano.delete(piece.id).then(resolve, reject);
         });
         closeWatcher = () => { clearTimeout(timer); watcher.close(); };
       });
@@ -345,18 +588,27 @@ it.each(["ensurePages", "recompute", "reconcile"] as const)(
     await f.previews.runNext();
     // A ready row forces validation to await real filesystem reads. A missing
     // second page also makes ensurePages/recompute try to enqueue new work.
-    f.db.prepare("UPDATE pieces SET page_count=2 WHERE id=?").run(piece.id);
-    const current = f.piano.get(piece.id)!;
-    f.db.prepare("UPDATE piece_preview_jobs SET status='running' WHERE piece_id=?").run(piece.id);
+    await f.db.execute("UPDATE dbo.pieces SET page_count = 2 WHERE id = @p0;", [
+      piece.id,
+    ]);
+    const current = (await f.piano.get(piece.id))!;
+    await f.db.execute(
+      "UPDATE dbo.piece_preview_jobs SET status = N'running' WHERE piece_id = @p0;",
+      [piece.id],
+    );
+    let deletion: Promise<void> | undefined;
+    const origPath = f.media.path.bind(f.media);
+    vi.spyOn(f.media, "path").mockImplementationOnce(async (rel) => {
+      const resolved = await origPath(rel);
+      deletion = f.piano.delete(piece.id);
+      return resolved;
+    });
     const work = method === "ensurePages" ? f.previews.ensurePages(current, [1, 2])
       : method === "recompute" ? f.previews.recompute(current)
       : f.previews.reconcile();
-    // Allow exclusive/reconcile entry to start validating before deleting.
-    await Promise.resolve();
-    const deletion = f.piano.delete(piece.id);
-    const [result] = await Promise.all([work, deletion]);
+    const [result] = await Promise.all([work, vi.waitFor(() => deletion ?? Promise.reject())]);
     if (method === "ensurePages") expect(result).toBe(false);
     await expectPieceRemoved(f, piece.id);
-    expect(f.previews.enqueue(current, [1])).toBeUndefined();
+    expect(await f.previews.enqueue(current, [1])).toBeUndefined();
   },
 );

@@ -1,7 +1,7 @@
 import { assertSignalOwned } from "../../runtime-lock.js";
 import { randomUUID } from "node:crypto";
 import { extname } from "node:path";
-import { type Db, now, immediate } from "../../db/index.js";
+import { type Db, type DbExecutor, now } from "../../db/index.js";
 import { runProcess } from "../../providers/process.js";
 import { MediaStore, ownedFs } from "./media-store.js";
 import { type Piece, PreviewService, validImage } from "./previews.js";
@@ -80,12 +80,11 @@ export class PianoService {
       }
       if (kind === "image" && !(await validImage(path, false, this.signal)))
         throw new Error("Invalid sheet image");
-      return await this.media.put("sheet", ext, data, (assetId) => {
-        this.db
-          .prepare(
-            "INSERT INTO pieces(id,title,file_type,sheet_asset_id,page_count,total_measures,preview_status,created_at) VALUES(?,?,?,?,?,?,?,?)",
-          )
-          .run(
+      return await this.media.put("sheet", ext, data, async (tx, assetId) => {
+        await tx.execute(
+          `INSERT INTO dbo.pieces (id, title, file_type, sheet_asset_id, page_count, total_measures, preview_status, composer, genre, created_at)
+           VALUES (@p0, @p1, @p2, @p3, @p4, @p5, @p6, @p7, @p8, @p9);`,
+          [
             id,
             title,
             kind,
@@ -93,23 +92,26 @@ export class PianoService {
             pages,
             measures.length,
             ["pdf", "image"].includes(kind) ? "pending" : "not_applicable",
+            metadata.composer,
+            metadata.genre,
             now(),
-          );
-        this.db
-          .prepare("UPDATE pieces SET composer=?,genre=? WHERE id=?")
-          .run(metadata.composer, metadata.genre, id);
-        measures.forEach((m, i) =>
-          this.db
-            .prepare("INSERT INTO piece_score_measures VALUES(?,?,?)")
-            .run(id, i + 1, JSON.stringify(m)),
+          ],
         );
-        const piece = this.get(id)!;
-        if (["pdf", "image"].includes(kind))
-          this.previews.enqueue(
+        for (let i = 0; i < measures.length; i++) {
+          await tx.execute(
+            "INSERT INTO dbo.piece_score_measures (piece_id, measure_number, content_json) VALUES (@p0, @p1, @p2);",
+            [id, i + 1, JSON.stringify(measures[i])],
+          );
+        }
+        const piece = (await this.getTx(tx, id))!;
+        if (["pdf", "image"].includes(kind)) {
+          await this.previews.enqueueTx(
+            tx,
             piece,
             Array.from({ length: Math.min(4, pages) }, (_, i) => i + 1),
             true,
           );
+        }
         return piece;
       });
     } finally {
@@ -117,19 +119,36 @@ export class PianoService {
     }
   }
   async delete(id: string) {
-    const piece = this.get(id);
-    if (!piece) return;
-    const assets = this.db
-      .prepare("SELECT asset_id id FROM takes WHERE piece_id=?")
-      .all(id) as { id: string }[];
-    if (piece.sheet_asset_id) assets.push({ id: piece.sheet_asset_id });
-    immediate(this.db, () => {
-      this.db.prepare("DELETE FROM pieces WHERE id=?").run(id);
-      for (const asset of assets)
-        this.db
-          .prepare("UPDATE media_assets SET state='deleting' WHERE id=?")
-          .run(asset.id);
-    });
+    const assets = await this.db.transaction(
+      async (tx) => {
+        const piece = await this.getTx(tx, id);
+        if (!piece) return undefined;
+        const takeAssets = await tx.query<{ id: string }>(
+          "SELECT asset_id AS id FROM dbo.takes WHERE piece_id = @p0;",
+          [id],
+        );
+        const allAssets = [...takeAssets];
+        if (piece.sheet_asset_id) allAssets.push({ id: piece.sheet_asset_id });
+        await tx.execute(
+          `UPDATE ip
+           SET source_take_id = NULL
+           FROM dbo.improvement_points ip
+           INNER JOIN dbo.takes t ON t.id = ip.source_take_id
+           WHERE t.piece_id = @p0;`,
+          [id],
+        );
+        await tx.execute("DELETE FROM dbo.pieces WHERE id = @p0;", [id]);
+        for (const asset of allAssets) {
+          await tx.execute(
+            "UPDATE dbo.media_assets SET state = N'deleting' WHERE id = @p0;",
+            [asset.id],
+          );
+        }
+        return allAssets;
+      },
+      { signal: this.signal },
+    );
+    if (!assets) return;
     for (const asset of assets) await this.media.remove(asset.id);
     await this.io.rm(await this.media.path(`sheet-previews/${id}`), {
       recursive: true,
@@ -142,8 +161,14 @@ export class PianoService {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
   }
-  get(id: string) {
-    return this.db.prepare("SELECT * FROM pieces WHERE id=?").get(id) as
-      Piece | undefined;
+  async getTx(exec: DbExecutor, id: string): Promise<Piece | undefined> {
+    return exec.queryOne<Piece>(
+      "SELECT * FROM dbo.pieces WHERE id = @p0;",
+      [id],
+      this.signal,
+    );
+  }
+  async get(id: string): Promise<Piece | undefined> {
+    return this.getTx(this.db, id);
   }
 }

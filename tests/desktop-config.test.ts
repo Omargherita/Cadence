@@ -9,11 +9,28 @@ import { loadDesktopRuntimeEnv, parseDesktopRuntimeEnv } from "../server/desktop
 import { createProviders } from "../server/providers/index.js";
 import { runProcess } from "../server/providers/process.js";
 import { buildApp } from "../server/app.js";
+import { provisionTestDatabase } from "./db-provision.js";
 const dirs: string[] = [];
+const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => {
   vi.unstubAllEnvs();
+  for (const fn of cleanups.splice(0).reverse()) await fn();
   for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true });
 });
+function dbEnvLines(dbCfg: ReturnType<typeof config>["db"]) {
+  const quote = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
+  return [
+    `CADENCE_DB_SERVER=${quote(dbCfg.server)}`,
+    `CADENCE_DB_PORT=${dbCfg.port}`,
+    `CADENCE_DB_DATABASE=${quote(dbCfg.database)}`,
+    `CADENCE_DB_USER=${quote(dbCfg.user)}`,
+    `CADENCE_DB_PASSWORD=${quote(dbCfg.password)}`,
+    `CADENCE_DB_ENCRYPT=${dbCfg.encrypt}`,
+    `CADENCE_DB_TRUST_SERVER_CERTIFICATE=${dbCfg.trustServerCertificate}`,
+    `CADENCE_DB_CONNECTION_TIMEOUT_MS=${dbCfg.connectionTimeoutMs}`,
+    `CADENCE_DB_REQUEST_TIMEOUT_MS=${dbCfg.requestTimeoutMs}`,
+  ].join("\n");
+}
 async function fixture(content = "") {
   const home = await mkdtemp(join(tmpdir(), "cadence-desktop-config-"));
   dirs.push(home);
@@ -92,8 +109,13 @@ it("loads the default ~/.config path and augments menu PATH without duplicates o
 });
 it("uses the same data directory as the EnvironmentFile consumed by cadence-backup.service", async () => {
   const { home, env } = await fixture();
+  const provisioned = await provisionTestDatabase();
+  cleanups.push(() => provisioned.cleanup());
   const dataDir = join(home, "shared data");
-  await writeFile(join(env.XDG_CONFIG_HOME, "cadence/v2.env"), `CADENCE_DATA_DIR='${dataDir}'`);
+  await writeFile(
+    join(env.XDG_CONFIG_HOME, "cadence/v2.env"),
+    `CADENCE_DATA_DIR='${dataDir}'\n${dbEnvLines(provisioned.dbConfig)}`,
+  );
   const merged = loadDesktopRuntimeEnv(env);
   const service = await readFile(join(resolvePackageRoot(), "deploy/systemd/cadence-backup.service"), "utf8");
   expect(service).toMatch(/EnvironmentFile=-.*\/cadence\/v2.env/);
@@ -102,6 +124,8 @@ it("uses the same data directory as the EnvironmentFile consumed by cadence-back
 });
 it("probes and runs executable providers with PATH and provider settings exclusively from v2.env, also through buildApp", async () => {
   const { home, env } = await fixture();
+  const provisioned = await provisionTestDatabase();
+  cleanups.push(() => provisioned.cleanup());
   const bin = join(home, "bin"), log = join(home, "calls.jsonl");
   await mkdir(bin);
   const shim = `#!${process.execPath}
@@ -112,7 +136,10 @@ else if (args.includes('-o')) fs.writeFileSync(args[args.indexOf('-o')+1], '{"ok
 else console.log('{"ok":true}');
 `;
   for (const name of ["file-only-opencode", "codex"]) await writeFile(join(bin, name), shim, { mode: 0o700 });
-  await writeFile(join(env.XDG_CONFIG_HOME, "cadence/v2.env"), `PATH=${bin}\nCADENCE_OPENCODE_BIN=file-only-opencode\nCADENCE_CONFIGURED_PROVIDERS=opencode,codex\nCADENCE_DATA_DIR=${home}/data`);
+  await writeFile(
+    join(env.XDG_CONFIG_HOME, "cadence/v2.env"),
+    `PATH=${bin}\nCADENCE_OPENCODE_BIN=file-only-opencode\nCADENCE_CONFIGURED_PROVIDERS=opencode,codex\nCADENCE_DATA_DIR=${home}/data\n${dbEnvLines(provisioned.dbConfig)}`,
+  );
   for (const key of ["PATH", "CADENCE_OPENCODE_BIN", "CADENCE_CONFIGURED_PROVIDERS"]) vi.stubEnv(key, undefined);
   const merged = loadDesktopRuntimeEnv(env);
   const providers = createProviders(merged);
@@ -122,7 +149,7 @@ else console.log('{"ok":true}');
   }
   const system = await buildApp({ env, workers: false, probeProviders: false });
   try {
-    expect(system.db.name).toBe(join(home, "data/db/app.db"));
+    expect(system.db.target.database).toBe(provisioned.database);
     const provider = system.providers.find(p => p.name === "opencode")!;
     expect(await provider.probe()).toMatchObject({ installed: true, configured: true, capable: true });
     expect(await provider.run("test", z.object({ ok: z.boolean() }))).toEqual({ ok: true });

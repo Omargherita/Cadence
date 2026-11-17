@@ -8,6 +8,8 @@ import { buildApp } from "../server/app.js";
 import { config } from "../server/config.js";
 import { HttpError } from "../server/errors.js";
 
+import { provisionTestDatabase } from "./db-provision.js";
+
 const clean: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
   vi.restoreAllMocks();
@@ -20,7 +22,12 @@ async function fixture(
 ) {
   const dir = await mkdtemp(join(tmpdir(), "cadence-security-"));
   clean.push(() => rm(dir, { recursive: true, force: true }));
-  const cfg = config({ CADENCE_DATA_DIR: dir, ...env }, { desktopToken: options.cfgDesktopToken });
+  const provisioned = await provisionTestDatabase();
+  clean.push(() => provisioned.cleanup());
+  const cfg = config(
+    { ...process.env, CADENCE_DATA_DIR: dir, ...env },
+    { db: provisioned.dbConfig, desktopToken: options.cfgDesktopToken },
+  );
   if (portOverride !== undefined) cfg.port = portOverride;
   const system = await buildApp({ cfg, desktopToken: options.desktopToken, workers: false, probeProviders: false });
   clean.push(() => system.app.close());
@@ -45,7 +52,7 @@ describe("HTTP trust", () => {
         expect(response.statusCode, `${method} Host: ${host}`).toBe(403);
       }
     }
-    expect(db.prepare("SELECT COUNT(*) n FROM tasks").get()).toEqual({ n: 0 });
+    expect(await db.queryOne("SELECT COUNT(*) AS n FROM dbo.tasks;")).toEqual({ n: 0 });
   });
 
   it("rejects an empty Host on the wire", async () => {
@@ -105,7 +112,7 @@ describe("HTTP trust", () => {
         expect(response.statusCode, `${host} Origin: ${origin}`).toBe(403);
       }
     }
-    expect(db.prepare("SELECT COUNT(*) n FROM tasks").get()).toEqual({ n: hosts.length });
+    expect(await db.queryOne("SELECT COUNT(*) AS n FROM dbo.tasks;")).toEqual({ n: hosts.length });
   });
 
   it.each([
@@ -122,7 +129,7 @@ describe("HTTP trust", () => {
         expect(response.statusCode, `${method} Host: ${host}`).toBe(403);
       }
     }
-    expect(db.prepare("SELECT COUNT(*) n FROM tasks").get()).toEqual({ n: 0 });
+    expect(await db.queryOne("SELECT COUNT(*) AS n FROM dbo.tasks;")).toEqual({ n: 0 });
   });
 
   it("preserves explicit allowed hosts in development instead of adding Vite defaults", async () => {
@@ -169,10 +176,10 @@ describe("HTTP trust", () => {
     }
     for (const method of ["PUT", "PATCH", "DELETE", "TRACE"] as const)
       expect((await app.inject({ method, url: "/api/v2/tasks", headers: { ...version, "sec-fetch-site": "cross-site" } })).statusCode).toBe(403);
-    expect(db.prepare("SELECT COUNT(*) n FROM tasks").get()).toEqual({ n: 0 });
-    expect(db.prepare("SELECT COUNT(*) n FROM task_events").get()).toEqual({ n: 0 });
-    expect(db.prepare("SELECT COUNT(*) n FROM pieces").get()).toEqual({ n: 0 });
-    expect(db.prepare("SELECT COUNT(*) n FROM media_assets").get()).toEqual({ n: 0 });
+    expect(await db.queryOne("SELECT COUNT(*) AS n FROM dbo.tasks;")).toEqual({ n: 0 });
+    expect(await db.queryOne("SELECT COUNT(*) AS n FROM dbo.task_events;")).toEqual({ n: 0 });
+    expect(await db.queryOne("SELECT COUNT(*) AS n FROM dbo.pieces;")).toEqual({ n: 0 });
+    expect(await db.queryOne("SELECT COUNT(*) AS n FROM dbo.media_assets;")).toEqual({ n: 0 });
   });
 
   it("accepts same-origin and non-browser mutations, including default ports", async () => {
@@ -225,8 +232,8 @@ describe("desktop token authentication", () => {
       });
       expect(response.statusCode).toBe("x-cadence-desktop-token" in headers ? 410 : 401);
     }
-    expect(db.prepare("SELECT COUNT(*) n FROM tasks").get()).toEqual({ n: 0 });
-    expect(db.prepare("SELECT COUNT(*) n FROM task_events").get()).toEqual({ n: 0 });
+    expect(await db.queryOne("SELECT COUNT(*) AS n FROM dbo.tasks;")).toEqual({ n: 0 });
+    expect(await db.queryOne("SELECT COUNT(*) AS n FROM dbo.task_events;")).toEqual({ n: 0 });
     expect((await app.inject("/")).statusCode).toBe(200);
     expect((await app.inject("/apiary")).statusCode).not.toBe(401);
   });
@@ -309,16 +316,16 @@ describe("HTTP error contracts", () => {
     }
   });
 
-  it("hides real SQLite failures and unexpected service failures", async () => {
+  it("hides real SQL Server failures and unexpected service failures", async () => {
     const { app, db, piano } = await fixture();
     vi.spyOn(piano, "create").mockRejectedValueOnce(new Error("secret storage path"));
     const response = await app.inject({ method: "POST", url: "/api/v2/pieces", headers: version, payload: { title: "valid" } });
     expect(response.statusCode).toBe(500);
     expect(response.json()).toEqual({ error: "Internal server error" });
-    db.exec("DROP TABLE tasks");
-    const sqlite = await app.inject("/api/v2/tasks");
-    expect(sqlite.statusCode).toBe(500);
-    expect(sqlite.json()).toEqual({ error: "Internal server error" });
+    await db.execute("DROP TABLE dbo.task_events; DROP TABLE dbo.tasks;");
+    const sqlErr = await app.inject("/api/v2/tasks");
+    expect(sqlErr.statusCode).toBe(500);
+    expect(sqlErr.json()).toEqual({ error: "Internal server error" });
   });
 
   it("preserves actual validation, domain, missing-resource, conflict and retirement contracts", async () => {

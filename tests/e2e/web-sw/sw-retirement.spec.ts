@@ -6,6 +6,7 @@ import { isAbsolute, join } from "node:path";
 import { buildApp } from "../../../server/app.js";
 import { config } from "../../../server/config.js";
 import { openDb } from "../../../server/db/index.js";
+import { provisionTestDatabase, type ProvisionedTestDb } from "../../db-provision.js";
 
 interface WebFixture {
   url: string;
@@ -21,9 +22,12 @@ const test = base.extend<{ webApp: WebFixture }>({
       throw new Error("CADENCE_PYTHON_BIN must be an absolute executable path");
     await access(python, constants.X_OK);
     const root = await mkdtemp(join(tmpdir(), "cadence-web-sw-"));
+    let provisioned: ProvisionedTestDb | undefined;
     let system: Awaited<ReturnType<typeof buildApp>> | undefined;
     try {
+      provisioned = await provisionTestDatabase();
       const env: NodeJS.ProcessEnv = {
+        ...process.env,
         PATH: process.env.PATH,
         HOME: join(root, "home"),
         XDG_CONFIG_HOME: join(root, "config"),
@@ -36,15 +40,15 @@ const test = base.extend<{ webApp: WebFixture }>({
       for (const path of [env.HOME!, env.XDG_CONFIG_HOME!, env.XDG_DATA_HOME!,
         env.XDG_CACHE_HOME!, env.CADENCE_DATA_DIR!])
         await mkdir(path, { recursive: true });
-      const cfg = config(env, { host: "127.0.0.1", port: 0 });
+      const cfg = config(env, { host: "127.0.0.1", port: 0, db: provisioned.dbConfig });
       try {
         await access(join(cfg.clientDir, "index.html"));
       } catch (cause) {
         throw new Error("Built client missing. Run npm run build -w client first.", { cause });
       }
       // Seed an empty migrated database before buildApp performs media recovery.
-      const db = openDb(join(cfg.dataDir, "db/app.db"));
-      db.close();
+      const db = await openDb(cfg.db);
+      await db.close();
       system = await buildApp({ cfg, env, workers: false, probeProviders: false });
       let legacy = true;
       system.app.addHook("onRequest", async (request, reply) => {
@@ -62,6 +66,7 @@ const test = base.extend<{ webApp: WebFixture }>({
       try {
         await system?.app.close();
       } finally {
+        await provisioned?.cleanup();
         await rm(root, { recursive: true, force: true });
       }
     }

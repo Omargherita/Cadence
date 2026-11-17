@@ -1,16 +1,22 @@
-import { mkdtemp, rm, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import assert from "node:assert/strict";
 import { buildApp } from "../server/app.js";
 import { config } from "../server/config.js";
 import { runProcess } from "../server/providers/process.js";
+import { provisionTestDatabase } from "./db-provision.js";
 const dir = await mkdtemp(join(tmpdir(), "cadence-server-smoke-"));
-const cfg = config({
-  CADENCE_DATA_DIR: dir,
-  CADENCE_PYTHON_BIN:
-    "/home/omar/.local/share/cadence/v2/analyzer-venv/bin/python",
-});
+const provisioned = await provisionTestDatabase();
+const cfg = config(
+  {
+    ...process.env,
+    CADENCE_DATA_DIR: dir,
+    CADENCE_PYTHON_BIN:
+      "/home/omar/.local/share/cadence/v2/analyzer-venv/bin/python",
+  },
+  { db: provisioned.dbConfig },
+);
 const { app, piano, takes, takeWorker } = await buildApp({
   cfg,
   workers: false,
@@ -57,7 +63,7 @@ try {
     const queued = response.json();
     assert.equal(queued.take_number, i);
     await takeWorker.tick();
-    const completed = takes.get(queued.id)!;
+    const completed = (await takes.get(queued.id))!;
     assert.equal(
       completed.analysis_status,
       "succeeded",
@@ -76,5 +82,6 @@ try {
   );
 } finally {
   await app.close();
+  await provisioned.cleanup();
   await rm(dir, { recursive: true, force: true });
 }

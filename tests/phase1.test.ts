@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, it } from "vitest";
-import { mkdtemp, rm, writeFile, mkdir, readFile } from "node:fs/promises";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { mkdtemp, rm, writeFile, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -8,6 +8,8 @@ import sharp from "sharp";
 import JSZip from "jszip";
 import { buildApp } from "../server/app.js";
 import { openDb, now } from "../server/db/index.js";
+import { acquireDbRuntimeLock } from "../server/db/client.js";
+import { acquireRuntimeLock } from "../server/runtime-lock.js";
 import { config } from "../server/config.js";
 import { classifyHttpError } from "../server/errors.js";
 import {
@@ -36,21 +38,27 @@ import {
 } from "../server/features/reports/calendar.js";
 import { ReportService } from "../server/features/reports/service.js";
 import { parseScore } from "../server/features/piano/musicxml.js";
+import { provisionTestDatabase } from "./db-provision.js";
 const clean: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
+  vi.restoreAllMocks();
   for (const fn of clean.splice(0).reverse()) await fn();
 });
 async function fixture() {
   const dir = await mkdtemp(join(tmpdir(), "cadence-test-"));
   clean.push(() => rm(dir, { recursive: true, force: true }));
-  const db = openDb(join(dir, "db/app.db"));
-  clean.push(async () => db.close());
+  const provisioned = await provisionTestDatabase();
+  clean.push(() => provisioned.cleanup());
+  const db = await openDb(provisioned.dbConfig);
+  clean.push(async () => {
+    if (db.open) await db.close();
+  });
   const media = new MediaStore(db, dir);
   await media.init();
   const previews = new PreviewService(db, media),
     piano = new PianoService(db, media, previews),
     takes = new TakeService(db, media);
-  return { dir, db, media, previews, piano, takes };
+  return { dir, db, dbConfig: provisioned.dbConfig, media, previews, piano, takes };
 }
 const telemetry: Telemetry = {
   duration: 10,
@@ -89,7 +97,10 @@ describe("Phase 1 invariants", () => {
       expect(classifyHttpError(new Error(message))).toEqual({ statusCode: 404, message });
     for (const error of [new Error("Unexpected internal failure"),
       new TypeError("Invalid planned date"), new SyntaxError("Invalid XML"),
-      Object.assign(new Error("Invalid planned date"), { code: "SQLITE_ERROR" }),
+      Object.assign(new Error("Invalid planned date"), { code: "EREQUEST" }),
+      Object.assign(new Error("Invalid planned date"), { number: 547 }),
+      Object.assign(new Error("Invalid planned date"), { state: 1 }),
+      Object.assign(new Error("Invalid planned date"), { class: 16 }),
       Object.assign(new Error("Invalid planned date"), { statusCode: 500 }),
       Object.assign(new Error("Invalid planned date"), { statusCode: 400.5 }),
       Object.assign(new Error("Invalid planned date"), { statusCode: "400" }),
@@ -99,8 +110,10 @@ describe("Phase 1 invariants", () => {
   it("guards old and unversioned mutations before multipart handling, and retires caches", async () => {
     const dir = await mkdtemp(join(tmpdir(), "cadence-http-"));
     clean.push(() => rm(dir, { recursive: true, force: true }));
+    const provisioned = await provisionTestDatabase();
+    clean.push(() => provisioned.cleanup());
     const { app } = await buildApp({
-      cfg: config({ CADENCE_DATA_DIR: dir }),
+      cfg: config(process.env, { dataDir: dir, db: provisioned.dbConfig }),
       workers: false,
       probeProviders: false,
     });
@@ -137,38 +150,71 @@ describe("Phase 1 invariants", () => {
     expect(sw.body).toContain("unregister()");
     expect((await app.inject("/")).headers["cache-control"]).toBe("no-store");
   });
+  it("awaits reports.schedule() before buildApp resolves and cleans up locks/DB if schedule() fails", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "cadence-sched-startup-"));
+    clean.push(() => rm(dir, { recursive: true, force: true }));
+    const provisioned = await provisionTestDatabase();
+    clean.push(() => provisioned.cleanup());
+    const cfg = config(process.env, { dataDir: dir, db: provisioned.dbConfig });
+
+    let releaseSchedule!: () => void;
+    let scheduleEntered!: () => void;
+    const entered = new Promise<void>((r) => { scheduleEntered = r; });
+    const spy = vi.spyOn(ReportService.prototype, "schedule").mockImplementationOnce(async () => {
+      scheduleEntered();
+      await new Promise<void>((r) => { releaseSchedule = r; });
+    });
+    let resolved = false;
+    const building = buildApp({ cfg, probeProviders: false }).then((built) => {
+      resolved = true;
+      return built;
+    });
+    await entered;
+    expect(resolved).toBe(false);
+    releaseSchedule();
+    const built = await building;
+    expect(resolved).toBe(true);
+    await built.app.close();
+    spy.mockRestore();
+
+    vi.spyOn(ReportService.prototype, "schedule").mockRejectedValueOnce(new Error("schedule boom"));
+    await expect(buildApp({ cfg, probeProviders: false })).rejects.toThrow("schedule boom");
+    const fileLock = await acquireRuntimeLock(dir);
+    await fileLock.release();
+    const dbLock = await acquireDbRuntimeLock(provisioned.dbConfig);
+    await dbLock.release();
+  });
   it("enforces canceled/completed exclusivity and writes event snapshots atomically", async () => {
     const { db } = await fixture();
-    const task = saveTask(db, {
+    const task = await saveTask(db, {
       title: "Task",
       finished: false,
       canceled: false,
     });
-    expect(db.prepare("SELECT COUNT(*) n FROM task_events").get()).toEqual({
+    expect(await db.queryOne("SELECT COUNT(*) AS n FROM dbo.task_events;")).toEqual({
       n: 1,
     });
-    expect(() =>
-      db
-        .prepare(
-          "UPDATE tasks SET canceled_at=?,finished=1,completed_at=? WHERE id=?",
-        )
-        .run(now(), now(), task.id),
-    ).toThrow();
+    await expect(
+      db.execute(
+        "UPDATE dbo.tasks SET canceled_at = @p0, finished = 1, completed_at = @p1 WHERE id = @p2;",
+        [now(), now(), task.id],
+      ),
+    ).rejects.toThrow();
   });
   it("uses Amman Saturday boundaries and freezes a first partial week without future edits", async () => {
     const { db } = await fixture();
     expect(
       weekAt(DateTime.fromISO("2026-11-13T21:00:00Z"), "Asia/Amman").weekStart,
     ).toBe("2026-11-14");
-    saveTask(db, { title: "Practice", finished: false, canceled: false });
-    const baseline = freezeBaseline(
+    await saveTask(db, { title: "Practice", finished: false, canceled: false });
+    const baseline = await freezeBaseline(
       db,
       "2026-11-14",
       "Asia/Amman",
       DateTime.fromISO("2026-11-16T12:00:00Z"),
     );
     expect(baseline.kind).toBe("midweek_initial");
-    expect(() =>
+    await expect(
       editFutureBaseline(
         db,
         "2026-11-14",
@@ -176,36 +222,44 @@ describe("Phase 1 invariants", () => {
         "Asia/Amman",
         DateTime.fromISO("2026-11-14T00:00:00Z"),
       ),
-    ).toThrow("frozen");
+    ).rejects.toThrow("frozen");
   });
   it("reclaims an expired report lease and fences the prior claimant", async () => {
     const { db } = await fixture();
     const service = new ReportService(db, [], "Asia/Amman");
-    const id = service.enqueue("2026-11-07", "scheduled")!;
-    expect(service.enqueue("2026-11-07", "scheduled")).toBeNull();
-    const first = service.claim()!;
-    db.prepare("UPDATE weekly_reports SET lease_expires_at=? WHERE id=?").run(
+    const id = (await service.enqueue("2026-11-07", "scheduled"))!;
+    expect(await service.enqueue("2026-11-07", "scheduled")).toBeNull();
+    const first = (await service.claim())!;
+    await db.execute("UPDATE dbo.weekly_reports SET lease_expires_at = @p0 WHERE id = @p1;", [
       "2000-01-01T00:00:00.000Z",
       id,
-    );
-    const second = service.claim()!;
+    ]);
+    const second = (await service.claim())!;
     expect(second.claim_token).not.toBe(first.claim_token);
     expect(second.attempts).toBe(2);
     expect(
-      db
-        .prepare(
-          "UPDATE weekly_reports SET status='succeeded' WHERE id=? AND claim_token=?",
+      (
+        await db.execute(
+          "UPDATE dbo.weekly_reports SET status = N'succeeded' WHERE id = @p0 AND claim_token = @p1;",
+          [id, first.claim_token],
         )
-        .run(id, first.claim_token).changes,
+      ).rowsAffected,
     ).toBe(0);
-    db.prepare("UPDATE weekly_reports SET lease_expires_at=? WHERE id=?").run(
-      "2000-01-01T00:00:00.000Z", id,
-    );
+    await db.execute("UPDATE dbo.weekly_reports SET lease_expires_at = @p0 WHERE id = @p1;", [
+      "2000-01-01T00:00:00.000Z",
+      id,
+    ]);
     await service.tick();
-    expect(db.prepare(
-      "SELECT status,attempts,claim_token,lease_expires_at FROM weekly_reports WHERE id=?",
-    ).get(id)).toEqual({
-      status: "pending", attempts: 2, claim_token: null, lease_expires_at: null,
+    expect(
+      await db.queryOne(
+        "SELECT status, attempts, claim_token, lease_expires_at FROM dbo.weekly_reports WHERE id = @p0;",
+        [id],
+      ),
+    ).toEqual({
+      status: "pending",
+      attempts: 2,
+      claim_token: null,
+      lease_expires_at: null,
     });
     const { CliProvider } = await import("../server/providers/index.js");
     const provider = new CliProvider("codex", "unused");
@@ -213,35 +267,44 @@ describe("Phase 1 invariants", () => {
       installed: true, configured: true, capable: true, lastRun: null,
     };
     provider.run = async () => {
-      const reclaimed = db.prepare(
-        "SELECT attempts,claim_token FROM weekly_reports WHERE id=?",
-      ).get(id) as { attempts: number; claim_token: string };
+      const reclaimed = (await db.queryOne(
+        "SELECT attempts, claim_token FROM dbo.weekly_reports WHERE id = @p0;",
+        [id],
+      )) as { attempts: number; claim_token: string };
       expect(reclaimed.attempts).toBe(3);
       expect(reclaimed.claim_token).not.toBe(second.claim_token);
       throw new Error("Provider failed");
     };
     const readyService = new ReportService(db, [provider], "Asia/Amman");
-    db.prepare("UPDATE weekly_reports SET status='running',claim_token=?,lease_expires_at=? WHERE id=?").run(
-      second.claim_token,
-      "2000-01-01T00:00:00.000Z", id,
+    await db.execute(
+      "UPDATE dbo.weekly_reports SET status = N'running', claim_token = @p0, lease_expires_at = @p1 WHERE id = @p2;",
+      [second.claim_token, "2000-01-01T00:00:00.000Z", id],
     );
     await readyService.tick();
-    expect(db.prepare(
-      "SELECT status,attempts,error FROM weekly_reports WHERE id=?",
-    ).get(id)).toEqual({
-      status: "failed", attempts: 3, error: "Error: Error: Provider failed",
+    expect(
+      await db.queryOne(
+        "SELECT status, attempts, error FROM dbo.weekly_reports WHERE id = @p0;",
+        [id],
+      ),
+    ).toEqual({
+      status: "failed",
+      attempts: 3,
+      error: "Error: Error: Provider failed",
     });
   });
   it("rejects Type 2 MIDI before allocating a take number and never reuses deleted numbers", async () => {
     const { piano, takes, db } = await fixture();
-    const piece = await piano.create("Piece", {filename:"score.musicxml",data:Buffer.from('<score-partwise><part id="P1"><measure number="1"><note><rest/><duration>1</duration></note></measure></part></score-partwise>')});
+    const piece = await piano.create("Piece", {
+      filename: "score.musicxml",
+      data: Buffer.from('<score-partwise><part id="P1"><measure number="1"><note><rest/><duration>1</duration></note></measure></part></score-partwise>'),
+    });
     const bad = Buffer.from(midi);
     bad.writeUInt16BE(2, 8);
     expect(() => midiPreflight(bad)).toThrow("Type 2");
     await expect(
       takes.upload(piece.id, "midi", bad, passageSchema.parse({})),
     ).rejects.toThrow();
-    expect(piano.get(piece.id)!.next_take_number).toBe(1);
+    expect((await piano.get(piece.id))!.next_take_number).toBe(1);
     const first = await takes.upload(
       piece.id,
       "midi",
@@ -256,49 +319,54 @@ describe("Phase 1 invariants", () => {
       passageSchema.parse({}),
     );
     expect(next.take_number).toBe(2);
-    expect(db.prepare("SELECT COUNT(*) n FROM takes").get()).toEqual({ n: 1 });
+    expect(await db.queryOne("SELECT COUNT(*) AS n FROM dbo.takes;")).toEqual({ n: 1 });
   });
   it("commits a superseded take as succeeded with telemetry and zero point changes", async () => {
     const { piano, takes, db } = await fixture();
-    const piece = await piano.create("Piece", {filename:"score.musicxml",data:Buffer.from('<score-partwise><part id="P1"><measure number="1"><note><rest/><duration>1</duration></note></measure></part></score-partwise>')}),
+    const piece = await piano.create("Piece", {
+        filename: "score.musicxml",
+        data: Buffer.from('<score-partwise><part id="P1"><measure number="1"><note><rest/><duration>1</duration></note></measure></part></score-partwise>'),
+      }),
       p = passageSchema.parse({});
     const old = await takes.upload(piece.id, "midi", midi, p),
       newer = await takes.upload(piece.id, "midi", midi, p);
-    takes.commit(newer.id, full, "unavailable_for_passage", []);
-    takes.commit(old.id, full, "full_musicxml", [
+    await takes.commit(newer.id, full, "unavailable_for_passage", []);
+    await takes.commit(old.id, full, "full_musicxml", [
       change("add", "timing", "Timing & Rhythm"),
     ]);
     expect(
-      db
-        .prepare(
-          "SELECT analysis_status,applied_reason,applied_to_points FROM takes WHERE id=?",
-        )
-        .get(old.id),
+      await db.queryOne(
+        "SELECT analysis_status, applied_reason, applied_to_points FROM dbo.takes WHERE id = @p0;",
+        [old.id],
+      ),
     ).toEqual({
       analysis_status: "succeeded",
       applied_reason: "superseded_by_watermark",
       applied_to_points: 0,
     });
-    expect(JSON.parse(takes.get(old.id)!.telemetry_json!)).toEqual(telemetry);
+    expect(JSON.parse((await takes.get(old.id))!.telemetry_json!)).toEqual(telemetry);
   });
   it("applies gated points with optimistic versions and rejects unsupported follow-up changes", async () => {
     const { piano, takes, db } = await fixture();
-    const piece = await piano.create("Policy", {filename:"score.musicxml",data:Buffer.from('<score-partwise><part id="P1"><measure number="1"><note><rest/><duration>1</duration></note></measure></part></score-partwise>')});
+    const piece = await piano.create("Policy", {
+      filename: "score.musicxml",
+      data: Buffer.from('<score-partwise><part id="P1"><measure number="1"><note><rest/><duration>1</duration></note></measure></part></score-partwise>'),
+    });
     const passage = passageSchema.parse({});
     const first = await takes.upload(piece.id, "midi", midi, passage);
-    takes.commit(
+    await takes.commit(
       first.id,
       { ...full, telemetry: { ...telemetry, ioiCv: 0.2 } },
       "full_musicxml",
       [change("add", "timing", "Timing & Rhythm")],
     );
-    const point = db.prepare("SELECT * FROM improvement_points").get() as {
+    const point = (await db.queryOne("SELECT * FROM dbo.improvement_points;")) as {
       id: string;
       version: number;
     };
     expect(point.version).toBe(1);
     const next = await takes.upload(piece.id, "midi", midi, passage);
-    takes.commit(next.id, full, "full_musicxml", [
+    await takes.commit(next.id, full, "full_musicxml", [
       {
         ...change("resolve", "timing", "Timing & Rhythm"),
         pointId: point.id,
@@ -306,12 +374,13 @@ describe("Phase 1 invariants", () => {
       },
     ]);
     expect(
-      db
-        .prepare("SELECT status,version FROM improvement_points WHERE id=?")
-        .get(point.id),
+      await db.queryOne(
+        "SELECT status, version FROM dbo.improvement_points WHERE id = @p0;",
+        [point.id],
+      ),
     ).toEqual({ status: "resolved", version: 2 });
     const third = await takes.upload(piece.id, "midi", midi, passage);
-    takes.commit(third.id, full, "full_musicxml", [
+    await takes.commit(third.id, full, "full_musicxml", [
       {
         ...change("update", "timing", "Timing & Rhythm"),
         pointId: point.id,
@@ -320,9 +389,10 @@ describe("Phase 1 invariants", () => {
     ]);
     expect(
       (
-        db
-          .prepare("SELECT conflict_notes_json FROM takes WHERE id=?")
-          .get(third.id) as { conflict_notes_json: string }
+        (await db.queryOne(
+          "SELECT conflict_notes_json FROM dbo.takes WHERE id = @p0;",
+          [third.id],
+        )) as { conflict_notes_json: string }
       ).conflict_notes_json,
     ).toContain("evidence_blocked");
   });
@@ -387,38 +457,42 @@ describe("Phase 1 invariants", () => {
     });
     await writeFile(target, png);
     await previews.reconcile();
-    expect(piano.get(piece.id)!.preview_status).toBe("initial_ready");
+    expect((await piano.get(piece.id))!.preview_status).toBe("initial_ready");
     expect(await previews.validPage(piece.id, 1)).toBe(true);
-    db.prepare("UPDATE pieces SET page_count=5,file_type='pdf' WHERE id=?").run(
-      piece.id,
+    await db.execute(
+      "UPDATE dbo.pieces SET page_count = 5, file_type = N'pdf' WHERE id = @p0;",
+      [piece.id],
     );
     // Preserve all four initial pages, then fail page 5 only.
     for (let page = 2; page <= 4; page++) {
       const rel = previews.target(piece.id, page);
       await writeFile(await media.path(rel), png);
-      db.prepare("INSERT INTO piece_preview_pages VALUES(?,?,?,'ready')").run(
-        piece.id,
-        page,
-        rel,
+      await db.execute(
+        "INSERT INTO dbo.piece_preview_pages (piece_id, page_number, relative_path, state) VALUES (@p0, @p1, @p2, N'ready');",
+        [piece.id, page, rel],
       );
     }
-    const later = previews.enqueue(piano.get(piece.id)!, [5], false);
-    db.prepare(
-      "UPDATE piece_preview_jobs SET attempts=3,status='failed' WHERE id=?",
-    ).run(later);
-    await previews.recompute(piano.get(piece.id)!);
-    expect(piano.get(piece.id)!.preview_status).toBe("initial_ready");
+    const later = await previews.enqueue((await piano.get(piece.id))!, [5], false);
+    await db.execute(
+      "UPDATE dbo.piece_preview_jobs SET attempts = 3, status = N'failed' WHERE id = @p0;",
+      [later],
+    );
+    await previews.recompute((await piano.get(piece.id))!);
+    expect((await piano.get(piece.id))!.preview_status).toBe("initial_ready");
     await writeFile(target, "corrupt");
     await previews.reconcile();
-    expect(piano.get(piece.id)!.preview_status).toBe("pending");
+    expect((await piano.get(piece.id))!.preview_status).toBe("pending");
   });
   it("requires explicit pages for PDF passages even when there are fewer than four pages", async () => {
     const { db, piano, media, previews } = await fixture();
-    const piece = await piano.create("Fake PDF", {filename:"score.musicxml",data:Buffer.from('<score-partwise><part id="P1"><measure number="1"><note><rest/><duration>1</duration></note></measure></part></score-partwise>')});
-    db.prepare("UPDATE pieces SET file_type='pdf',page_count=2 WHERE id=?").run(
+    const piece = await piano.create("Fake PDF", {
+      filename: "score.musicxml",
+      data: Buffer.from('<score-partwise><part id="P1"><measure number="1"><note><rest/><duration>1</duration></note></measure></part></score-partwise>'),
+    });
+    await db.execute("UPDATE dbo.pieces SET file_type = N'pdf', page_count = 2 WHERE id = @p0;", [
       piece.id,
-    );
-    const p = piano.get(piece.id)!;
+    ]);
+    const p = (await piano.get(piece.id))!;
     expect(
       (
         await selectScoreCoverage(
@@ -430,15 +504,16 @@ describe("Phase 1 invariants", () => {
         )
       ).coverage,
     ).toBe("unavailable_for_passage");
-    db.prepare(
-      "UPDATE pieces SET file_type='musicxml',total_measures=0 WHERE id=?",
-    ).run(piece.id);
+    await db.execute(
+      "UPDATE dbo.pieces SET file_type = N'musicxml', total_measures = 0 WHERE id = @p0;",
+      [piece.id],
+    );
     expect(
       await selectScoreCoverage(
         db,
         media,
         previews,
-        piano.get(piece.id)!,
+        (await piano.get(piece.id))!,
         passageSchema.parse({}),
       ),
     ).toEqual({

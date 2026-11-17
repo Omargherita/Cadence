@@ -106,16 +106,17 @@ async function passageUploadFixture() {
   clean.push(f.close);
   const system = await buildApp({
     db: f.db,
-    cfg: config({ CADENCE_DATA_DIR: f.dir }),
+    cfg: config(process.env, { dataDir: f.dir, db: f.dbConfig }),
     workers: false,
     probeProviders: false,
   });
   clean.push(() => system.app.close());
   const pieceId = crypto.randomUUID();
   // Seed a piece without a sheet asset so rejected uploads must leave zero assets.
-  f.db.prepare(
-    "INSERT INTO pieces(id,title,file_type,created_at) VALUES(?,?,'none',?)",
-  ).run(pieceId, "Passage validation", new Date().toISOString());
+  await f.db.execute(
+    "INSERT INTO dbo.pieces (id, title, file_type, created_at) VALUES (@p0, @p1, N'none', @p2);",
+    [pieceId, "Passage validation", new Date().toISOString()],
+  );
   const upload = (fields: Record<string, string>) => system.app.inject({
     method: "POST",
     url: `/api/v2/pieces/${pieceId}/takes`,
@@ -134,15 +135,16 @@ async function passageUploadFixture() {
     ]),
   });
   const expectNoAllocations = async () => {
-    expect(f.db.prepare("SELECT COUNT(*) n FROM takes").get()).toEqual({ n: 0 });
-    expect(f.db.prepare("SELECT COUNT(*) n FROM media_assets").get()).toEqual({ n: 0 });
+    expect(await f.db.queryOne("SELECT COUNT(*) AS n FROM dbo.takes;")).toEqual({ n: 0 });
+    expect(await f.db.queryOne("SELECT COUNT(*) AS n FROM dbo.media_assets;")).toEqual({ n: 0 });
     const entries = await readdir(system.media.root, {
       recursive: true, withFileTypes: true,
     });
     expect(entries.filter((entry) => !entry.isDirectory())).toEqual([]);
     expect(system.media.activeUploads.size).toBe(0);
-    expect(f.db.prepare("SELECT next_take_number FROM pieces WHERE id=?")
-      .get(pieceId)).toEqual({ next_take_number: 1 });
+    expect(
+      await f.db.queryOne("SELECT next_take_number FROM dbo.pieces WHERE id = @p0;", [pieceId]),
+    ).toEqual({ next_take_number: 1 });
   };
   return { ...f, system, pieceId, upload, expectNoAllocations };
 }
@@ -184,12 +186,14 @@ it("accepts full-piece and paired-range multipart uploads with normalized passag
       scorePages: fields.scorePages?.trim() || null,
     };
     expect(JSON.parse(response.json().passage_json)).toEqual(expected);
-    const row = f.db.prepare("SELECT passage_json FROM takes WHERE id=?")
-      .get(response.json().id) as { passage_json: string };
+    const row = (await f.db.queryOne(
+      "SELECT passage_json FROM dbo.takes WHERE id = @p0;",
+      [response.json().id],
+    )) as { passage_json: string };
     expect(JSON.parse(row.passage_json)).toEqual(expected);
   }
-  expect(f.db.prepare("SELECT COUNT(*) n FROM takes").get()).toEqual({ n: 5 });
-  expect(f.db.prepare("SELECT COUNT(*) n FROM media_assets").get()).toEqual({ n: 5 });
+  expect(await f.db.queryOne("SELECT COUNT(*) AS n FROM dbo.takes;")).toEqual({ n: 5 });
+  expect(await f.db.queryOne("SELECT COUNT(*) AS n FROM dbo.media_assets;")).toEqual({ n: 5 });
 });
 
 it("rejects loose JSON measure coercions through the teacher endpoint", async () => {
@@ -276,28 +280,29 @@ it("requires canonical velocityRange, correct formats, coverage, note counts and
     Buffer.from("ID3dummy"),
     passage,
   );
-  f.takes.commit(first.id, analysis, "unavailable_for_passage", []);
+  await f.takes.commit(first.id, analysis, "unavailable_for_passage", []);
   const gap = await f.takes.upload(
     p.id,
     "mp3",
     Buffer.from("ID3dummy"),
     passage,
   );
-  f.takes.commit(
+  await f.takes.commit(
     gap.id,
     { ...analysis, comparability: "inconclusive" },
     "unavailable_for_passage",
     [],
   );
   const t = await f.takes.upload(p.id, "mp3", Buffer.from("ID3dummy"), passage);
-  expect(f.takes.baseline(t)?.id).toBe(first.id);
+  expect((await f.takes.baseline(t))?.id).toBe(first.id);
   const pointId = crypto.randomUUID();
-  f.db
-    .prepare(
-      "INSERT INTO improvement_points VALUES(?,?, 'Dynamics & Balance','dynamics','Practice','open',1,NULL,?,?)",
-    )
-    .run(pointId, p.id, new Date().toISOString(), new Date().toISOString());
-  f.takes.commit(
+  const timestamp = new Date().toISOString();
+  await f.db.execute(
+    `INSERT INTO dbo.improvement_points (id, piece_id, category, facet, text, status, version, source_take_id, created_at, updated_at)
+     VALUES (@p0, @p1, N'Dynamics & Balance', N'dynamics', N'Practice', N'open', 1, NULL, @p2, @p3);`,
+    [pointId, p.id, timestamp, timestamp],
+  );
+  await f.takes.commit(
     t.id,
     { ...analysis, telemetry: { ...telemetry, rmsDynamicRangeDb: 10 } },
     "unavailable_for_passage",
@@ -311,9 +316,10 @@ it("requires canonical velocityRange, correct formats, coverage, note counts and
   );
   expect(
     (
-      f.db
-        .prepare("SELECT status FROM improvement_points WHERE id=?")
-        .get(pointId) as any
+      (await f.db.queryOne(
+        "SELECT status FROM dbo.improvement_points WHERE id = @p0;",
+        [pointId],
+      )) as any
     ).status,
   ).toBe("open");
   const e: Evidence = {
@@ -346,26 +352,29 @@ it("allocates 13 after deleting 12 across restart and fences delayed 11", async 
   const f = await fixture();
   clean.push(f.close);
   const p = await f.piece();
-  f.db.prepare("UPDATE pieces SET next_take_number=11 WHERE id=?").run(p.id);
+  await f.db.execute("UPDATE dbo.pieces SET next_take_number = 11 WHERE id = @p0;", [
+    p.id,
+  ]);
   const eleven = await f.takes.upload(p.id, "midi", midi, passage),
     twelve = await f.takes.upload(p.id, "midi", midi, passage);
-  f.takes.commit(twelve.id, analysis, "full_musicxml", []);
+  await f.takes.commit(twelve.id, analysis, "full_musicxml", []);
   await f.takes.delete(twelve.id);
-  f.db.close();
-  const db = openDb(join(f.dir, "db/app.db"));
-  clean.push(async () => db.close());
+  await f.db.close();
+  const db = await openDb(f.dbConfig);
+  clean.push(async () => {
+    if (db.open) await db.close();
+  });
   const service = new TakeService(db, new MediaStore(db, f.dir));
   const thirteen = await service.upload(p.id, "midi", midi, passage);
   expect(thirteen.take_number).toBe(13);
-  service.commit(eleven.id, analysis, "full_musicxml", [
+  await service.commit(eleven.id, analysis, "full_musicxml", [
     change("add", "timing", "Timing & Rhythm"),
   ]);
   expect(
-    db
-      .prepare(
-        "SELECT analysis_status,applied_to_points,applied_reason FROM takes WHERE id=?",
-      )
-      .get(eleven.id),
+    await db.queryOne(
+      "SELECT analysis_status, applied_to_points, applied_reason FROM dbo.takes WHERE id = @p0;",
+      [eleven.id],
+    ),
   ).toEqual({
     analysis_status: "succeeded",
     applied_to_points: 0,
@@ -386,18 +395,19 @@ it.each([
     ),
   );
   for (const i of order)
-    f.takes.commit(takes[i]!.id, analysis, "full_musicxml", []);
+    await f.takes.commit(takes[i]!.id, analysis, "full_musicxml", []);
   expect(
     (
-      f.db
-        .prepare("SELECT last_applied_take_number n FROM pieces WHERE id=?")
-        .get(p.id) as any
+      (await f.db.queryOne(
+        "SELECT last_applied_take_number AS n FROM dbo.pieces WHERE id = @p0;",
+        [p.id],
+      )) as any
     ).n,
   ).toBe(3);
   expect(
-    f.db
-      .prepare("SELECT COUNT(*) n FROM takes WHERE analysis_status='succeeded'")
-      .get(),
+    await f.db.queryOne(
+      "SELECT COUNT(*) AS n FROM dbo.takes WHERE analysis_status = N'succeeded';",
+    ),
   ).toEqual({ n: 3 });
 });
 it("discards stale point versions into conflict notes and survives piece/take deletion during analysis", async () => {
@@ -405,15 +415,15 @@ it("discards stale point versions into conflict notes and survives piece/take de
   clean.push(f.close);
   const p = await f.piece(),
     first = await f.takes.upload(p.id, "midi", midi, passage);
-  f.takes.commit(first.id, analysis, "full_musicxml", [
+  await f.takes.commit(first.id, analysis, "full_musicxml", [
     change("add", "timing", "Timing & Rhythm"),
   ]);
-  const point = f.db.prepare("SELECT * FROM improvement_points").get() as any;
-  f.db
-    .prepare("UPDATE improvement_points SET version=2 WHERE id=?")
-    .run(point.id);
+  const point = (await f.db.queryOne("SELECT * FROM dbo.improvement_points;")) as any;
+  await f.db.execute("UPDATE dbo.improvement_points SET version = 2 WHERE id = @p0;", [
+    point.id,
+  ]);
   const second = await f.takes.upload(p.id, "midi", midi, passage);
-  f.takes.commit(
+  await f.takes.commit(
     second.id,
     { ...analysis, telemetry: { ...telemetry, ioiCv: 0.15 } },
     "full_musicxml",
@@ -427,38 +437,60 @@ it("discards stale point versions into conflict notes and survives piece/take de
   );
   expect(
     (
-      f.db
-        .prepare("SELECT conflict_notes_json FROM takes WHERE id=?")
-        .get(second.id) as any
+      (await f.db.queryOne(
+        "SELECT conflict_notes_json FROM dbo.takes WHERE id = @p0;",
+        [second.id],
+      )) as any
     ).conflict_notes_json,
   ).toContain("version_or_identity_conflict");
   const third = await f.takes.upload(p.id, "midi", midi, passage);
   await f.takes.delete(third.id);
-  expect(() => f.takes.commit(third.id, analysis, "full_musicxml", [])).toThrow(
-    "Take not found",
-  );
+  await expect(
+    f.takes.commit(third.id, analysis, "full_musicxml", []),
+  ).rejects.toThrow("Take not found");
   const fourth = await f.takes.upload(p.id, "midi", midi, passage);
   await f.piano.delete(p.id);
-  expect(() =>
+  await expect(
     f.takes.commit(fourth.id, analysis, "full_musicxml", []),
-  ).toThrow("Take not found");
-  expect(f.db.prepare("SELECT COUNT(*) n FROM takes").get()).toEqual({ n: 0 });
+  ).rejects.toThrow("Take not found");
+  expect(await f.db.queryOne("SELECT COUNT(*) AS n FROM dbo.takes;")).toEqual({ n: 0 });
+});
+it("clears improvement_points.source_take_id before deleting a referenced take", async () => {
+  const f = await fixture();
+  clean.push(f.close);
+  const p = await f.piece();
+  const take = await f.takes.upload(p.id, "midi", midi, passage);
+  await f.takes.commit(take.id, analysis, "full_musicxml", [
+    change("add", "timing", "Timing & Rhythm"),
+  ]);
+  const before = await f.db.queryOne<{ id: string; source_take_id: string | null }>(
+    "SELECT id, source_take_id FROM dbo.improvement_points WHERE piece_id = @p0;",
+    [p.id],
+  );
+  expect(before?.source_take_id).toBe(take.id);
+  await f.takes.delete(take.id);
+  expect(await f.takes.get(take.id)).toBeUndefined();
+  const after = await f.db.queryOne<{ id: string; source_take_id: string | null }>(
+    "SELECT id, source_take_id FROM dbo.improvement_points WHERE id = @p0;",
+    [before!.id],
+  );
+  expect(after).toEqual({ id: before!.id, source_take_id: null });
 });
 it("selects cross-format context only when no eligible same-format baseline exists", async () => {
   const f = await fixture();
   clean.push(f.close);
   const p = await f.piece();
   const m = await f.takes.upload(p.id, "midi", midi, passage);
-  f.takes.commit(
+  await f.takes.commit(
     m.id,
     { ...analysis, comparability: "baseline" },
     "full_musicxml",
     [],
   );
   const a = await f.takes.upload(p.id, "mp3", Buffer.from("ID3test"), passage);
-  expect(f.takes.baseline(a)).toBeUndefined();
-  expect(f.takes.crossFormatBaseline(a)?.id).toBe(m.id);
-  f.takes.commit(
+  expect(await f.takes.baseline(a)).toBeUndefined();
+  expect((await f.takes.crossFormatBaseline(a))?.id).toBe(m.id);
+  await f.takes.commit(
     a.id,
     {
       ...analysis,
@@ -478,7 +510,7 @@ it("selects cross-format context only when no eligible same-format baseline exis
     Buffer.from("ID3test"),
     passage,
   );
-  expect(f.takes.baseline(next)?.id).toBe(a.id);
+  expect((await f.takes.baseline(next))?.id).toBe(a.id);
 });
 
 async function workerFixture(providers: CliProvider[] = []) {
@@ -488,14 +520,20 @@ async function workerFixture(providers: CliProvider[] = []) {
   const take = await f.takes.upload(piece.id, "midi", midi, passage);
   const teacher = new TeacherService(f.db, f.media, f.previews, providers);
   const worker = new TakeWorker(
-    f.db, config({ CADENCE_DATA_DIR: f.dir }), f.media, f.previews, f.takes, teacher,
+    f.db,
+    config(process.env, { dataDir: f.dir, db: f.dbConfig }),
+    f.media,
+    f.previews,
+    f.takes,
+    teacher,
   );
-  const process = vi.spyOn(processModule, "runProcess").mockResolvedValue({
-    stdout: JSON.stringify(analysis), stderr: "",
+  const processSpy = vi.spyOn(processModule, "runProcess").mockResolvedValue({
+    stdout: JSON.stringify(analysis),
+    stderr: "",
   });
   const ask = vi.spyOn(teacher, "ask");
   const commit = vi.spyOn(f.takes, "commit");
-  return { ...f, piece, take, teacher, worker, process, ask, commit };
+  return { ...f, piece, take, teacher, worker, process: processSpy, ask, commit };
 }
 
 const teacherResponse: TeacherResponse = {
@@ -517,20 +555,25 @@ it.each(["take", "piece"] as const)(
       const provider = readyProvider();
       vi.spyOn(provider, "run").mockResolvedValue(teacherResponse);
       const f = await workerFixture([provider]);
-      const remove = () => {
-        f.db.prepare(`DELETE FROM ${target === "take" ? "takes" : "pieces"} WHERE id=?`)
-          .run(target === "take" ? f.take.id : f.piece.id);
+      const remove = async () => {
+        await f.db.execute(
+          `DELETE FROM dbo.${target === "take" ? "takes" : "pieces"} WHERE id = @p0;`,
+          [target === "take" ? f.take.id : f.piece.id],
+        );
       };
       if (boundary === "claim") {
-        // Delete in the claim transaction, before tick receives its claimed row.
-        f.db.exec(`CREATE TRIGGER cancel_claim AFTER UPDATE OF analysis_status ON takes
-          WHEN NEW.analysis_status='running' BEGIN
-          DELETE FROM ${target === "take" ? "takes WHERE id=NEW.id" : "pieces WHERE id=NEW.piece_id"}; END`);
+        // Delete immediately after the claim transaction commits, before tick receives the claimed row.
+        const origTx = f.db.transaction.bind(f.db);
+        vi.spyOn(f.db, "transaction").mockImplementationOnce(async (fn, opts) => {
+          const claimed = await origTx(fn, opts);
+          await remove();
+          return claimed;
+        });
       } else if (boundary.startsWith("coverage")) {
         const select = coverageModule.selectScoreCoverage;
         vi.spyOn(coverageModule, "selectScoreCoverage").mockImplementationOnce(async (...args) => {
           const score = await select(...args);
-          remove();
+          await remove();
           if (boundary === "coverage_error") throw new Error("coverage interrupted");
           return score;
         });
@@ -538,33 +581,34 @@ it.each(["take", "piece"] as const)(
         const path = f.media.path.bind(f.media);
         vi.spyOn(f.media, "path").mockImplementationOnce(async (...args) => {
           const result = await path(...args);
-          remove();
+          await remove();
           return result;
         });
       } else if (boundary.startsWith("analysis")) {
         f.process.mockImplementationOnce(async () => {
-          remove();
+          await remove();
           if (boundary === "analysis_error") throw new Error("analyzer interrupted");
           return { stdout: JSON.stringify(analysis), stderr: "" };
         });
       } else if (boundary === "teacher_result") {
         f.ask.mockImplementationOnce(async () => {
-          remove();
+          await remove();
           return { ...teacherResponse, id: crypto.randomUUID(), references: [], score_coverage: "full_musicxml" };
         });
       } else {
         // The real TeacherService must also cancel before writing its request.
         vi.mocked(provider.run).mockImplementationOnce(async () => {
-          remove();
+          await remove();
           if (boundary === "teacher_error") throw new Error("provider interrupted");
           return teacherResponse;
         });
       }
       const failureWrites: string[] = [];
-      const prepare = f.db.prepare.bind(f.db);
-      vi.spyOn(f.db, "prepare").mockImplementation((sql) => {
-        if (sql.includes("analysis_status='failed'")) failureWrites.push(sql);
-        return prepare(sql);
+      const origExecute = f.db.execute.bind(f.db);
+      vi.spyOn(f.db, "execute").mockImplementation((sql, ...rest) => {
+        if (sql.includes("analysis_status = N'failed'") || sql.includes("analysis_status='failed'"))
+          failureWrites.push(sql);
+        return origExecute(sql, ...rest);
       });
       await expect(f.worker.tick(), boundary).resolves.toBeUndefined();
       expect(f.ask.mock.calls.length, boundary).toBe(boundary.startsWith("teacher") ? 1 : 0);
@@ -573,8 +617,7 @@ it.each(["take", "piece"] as const)(
       if (["claim", "coverage", "coverage_error", "media"].includes(boundary))
         expect(f.process, boundary).not.toHaveBeenCalled();
       for (const table of ["takes", "improvement_points", "teacher_requests"])
-        expect(f.db.prepare(`SELECT COUNT(*) n FROM ${table}`).get(), boundary).toEqual({ n: 0 });
-      expect(f.db.pragma("foreign_key_check"), boundary).toEqual([]);
+        expect(await f.db.queryOne(`SELECT COUNT(*) AS n FROM dbo.${table};`), boundary).toEqual({ n: 0 });
       vi.restoreAllMocks();
     }
   },
@@ -587,24 +630,28 @@ it.each(["piece", "take"] as const)(
       const provider = readyProvider();
       const run = vi.spyOn(provider, "run").mockResolvedValue(teacherResponse);
       const f = await workerFixture([provider]);
-      const remove = () => f.db
-        .prepare(`DELETE FROM ${target === "piece" ? "pieces" : "takes"} WHERE id=?`)
-        .run(target === "piece" ? f.piece.id : f.take.id);
+      const remove = () =>
+        f.db.execute(
+          `DELETE FROM dbo.${target === "piece" ? "pieces" : "takes"} WHERE id = @p0;`,
+          [target === "piece" ? f.piece.id : f.take.id],
+        );
       if (boundary === "coverage") {
         const select = coverageModule.selectScoreCoverage;
         vi.spyOn(coverageModule, "selectScoreCoverage").mockImplementationOnce(async (...args) => {
           const result = await select(...args);
-          remove();
+          await remove();
           return result;
         });
       } else {
-        run.mockImplementationOnce(async () => { remove(); return teacherResponse; });
+        run.mockImplementationOnce(async () => {
+          await remove();
+          return teacherResponse;
+        });
       }
       await expect(f.teacher.ask(f.piece, passage, analysis, target === "take" ? { takeId: f.take.id } : undefined))
         .rejects.toThrow(target === "piece" ? "Piece not found" : "Take not found");
       expect(run.mock.calls.length).toBe(boundary === "coverage" ? 0 : 1);
-      expect(f.db.prepare("SELECT COUNT(*) n FROM teacher_requests").get()).toEqual({ n: 0 });
-      expect(f.db.pragma("foreign_key_check")).toEqual([]);
+      expect(await f.db.queryOne("SELECT COUNT(*) AS n FROM dbo.teacher_requests;")).toEqual({ n: 0 });
       vi.restoreAllMocks();
     }
   },
@@ -621,20 +668,31 @@ it.each(["missing", "throwing"] as const)(
         ? { ...analysis, comparability: "inconclusive" as const } : analysis;
       f.process.mockResolvedValue({ stdout: JSON.stringify(result), stderr: "" });
       if (reason === "superseded_by_watermark")
-        f.db.prepare("UPDATE pieces SET last_applied_take_number=? WHERE id=?")
-          .run(f.take.take_number, f.piece.id);
+        await f.db.execute("UPDATE dbo.pieces SET last_applied_take_number = @p0 WHERE id = @p1;", [
+          f.take.take_number,
+          f.piece.id,
+        ]);
       await expect(f.worker.tick()).resolves.toBeUndefined();
       const diagnostic = `teacher_failed:${failure === "missing" ? "No configured teacher providers" : "provider offline"}`;
-      expect(f.db.prepare(`SELECT analysis_status,telemetry_json,analysis_json,score_coverage,
-        error,applied_reason,conflict_notes_json,applied_to_points FROM takes WHERE id=?`)
-        .get(f.take.id)).toEqual({
-          analysis_status: "succeeded", telemetry_json: JSON.stringify(telemetry),
-          analysis_json: JSON.stringify(result), score_coverage: "full_musicxml",
-          error: null, applied_reason: reason, conflict_notes_json: JSON.stringify([diagnostic]),
-          applied_to_points: 0,
-        });
-      expect(f.db.prepare("SELECT COUNT(*) n FROM improvement_points").get()).toEqual({ n: 0 });
-      expect(f.db.prepare("SELECT COUNT(*) n FROM teacher_requests").get()).toEqual({ n: 0 });
+      expect(
+        await f.db.queryOne(
+          `SELECT analysis_status, telemetry_json, analysis_json, score_coverage,
+                  error, applied_reason, conflict_notes_json, applied_to_points
+           FROM dbo.takes WHERE id = @p0;`,
+          [f.take.id],
+        ),
+      ).toEqual({
+        analysis_status: "succeeded",
+        telemetry_json: JSON.stringify(telemetry),
+        analysis_json: JSON.stringify(result),
+        score_coverage: "full_musicxml",
+        error: null,
+        applied_reason: reason,
+        conflict_notes_json: JSON.stringify([diagnostic]),
+        applied_to_points: 0,
+      });
+      expect(await f.db.queryOne("SELECT COUNT(*) AS n FROM dbo.improvement_points;")).toEqual({ n: 0 });
+      expect(await f.db.queryOne("SELECT COUNT(*) AS n FROM dbo.teacher_requests;")).toEqual({ n: 0 });
       vi.restoreAllMocks();
     }
   },
@@ -645,10 +703,16 @@ it("preserves diagnostic notes alongside mutation conflict notes", async () => {
   clean.push(f.close);
   const piece = await f.piece();
   const take = await f.takes.upload(piece.id, "midi", midi, passage);
-  f.takes.commit(take.id, analysis, "full_musicxml", [
-    change("update", "timing", "Timing & Rhythm"),
-  ], ["diagnostic"]);
-  const row = f.db.prepare("SELECT conflict_notes_json FROM takes WHERE id=?")
-    .get(take.id) as { conflict_notes_json: string };
+  await f.takes.commit(
+    take.id,
+    analysis,
+    "full_musicxml",
+    [change("update", "timing", "Timing & Rhythm")],
+    ["diagnostic"],
+  );
+  const row = (await f.db.queryOne(
+    "SELECT conflict_notes_json FROM dbo.takes WHERE id = @p0;",
+    [take.id],
+  )) as { conflict_notes_json: string };
   expect(JSON.parse(row.conflict_notes_json)).toEqual(["diagnostic", "evidence_blocked:timing:update"]);
 });

@@ -52,8 +52,15 @@ export function classifyHttpError(error: unknown): { statusCode: number; message
   }
   if (error instanceof Error) {
     const status = (error as Error & { statusCode?: unknown }).statusCode;
-    // Never reinterpret server-status errors or errors from FS/SQLite/subclasses.
-    if (status === undefined && error.constructor === Error && !("code" in error)) {
+    // Never reinterpret server-status errors or errors from FS/SQL Server/subclasses.
+    if (
+      status === undefined &&
+      error.constructor === Error &&
+      !("code" in error) &&
+      !("number" in error) &&
+      !("state" in error) &&
+      !("class" in error)
+    ) {
       if (error.message === "Piece not found" || error.message === "Take not found")
         return { statusCode: 404, message: error.message };
       if (badRequests.has(error.message)) return { statusCode: 400, message: error.message };

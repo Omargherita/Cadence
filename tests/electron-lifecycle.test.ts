@@ -11,6 +11,7 @@ import { acquireRuntimeLock } from "../server/runtime-lock.js";
 import { PreviewService } from "../server/features/piano/previews.js";
 import { MediaStore } from "../server/features/piano/media-store.js";
 import { xml } from "./helpers.js";
+import { provisionTestDatabase } from "./db-provision.js";
 
 const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
@@ -362,8 +363,10 @@ describe("desktop lifecycle", () => {
   it("boots the real adapter with token auth and releases the runtime lock on close", async () => {
     const dir = await mkdtemp(join(tmpdir(), "cadence-lifecycle-"));
     cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const provisioned = await provisionTestDatabase();
+    cleanups.push(() => provisioned.cleanup());
     const backend = await startServer({ token: "desktop-token", onLockLost: vi.fn() }, {
-      cfg: config(process.env, { dataDir: dir, host: "0.0.0.0", port: 5006, allowedHosts: ["evil.example"] }),
+      cfg: config(process.env, { dataDir: dir, host: "0.0.0.0", port: 5006, allowedHosts: ["evil.example"], db: provisioned.dbConfig }),
       workers: false, probeProviders: false,
     });
     cleanups.push(() => backend.close());
@@ -377,13 +380,15 @@ describe("desktop lifecycle", () => {
     const lock = await acquireRuntimeLock(dir);
     await lock.release();
     const replacement = await startServer({ token: "replacement", onLockLost: vi.fn() }, {
-      cfg: config(process.env, { dataDir: dir }), workers: false, probeProviders: false,
+      cfg: config(process.env, { dataDir: dir, db: provisioned.dbConfig }), workers: false, probeProviders: false,
     });
     await replacement.close();
   });
   it("waits for real in-flight worker cleanup before quit and releases database ownership", async () => {
     const dir = await mkdtemp(join(tmpdir(), "cadence-lifecycle-work-"));
     cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const provisioned = await provisionTestDatabase();
+    cleanups.push(() => provisioned.cleanup());
     const entered = deferred(), work = deferred();
     const worker = vi.spyOn(PreviewService.prototype, "runNext").mockImplementation(async () => {
       entered.resolve();
@@ -396,7 +401,7 @@ describe("desktop lifecycle", () => {
     const lifecycle = createDesktopLifecycle({
       security: { setActiveBackend() {}, clearActiveBackend() {} },
       loadApp: async () => {}, loadRecovery: async () => {}, app, signals,
-      buildOptions: { cfg: config(process.env, { dataDir: dir }), probeProviders: false },
+      buildOptions: { cfg: config(process.env, { dataDir: dir, db: provisioned.dbConfig }), probeProviders: false },
     });
     cleanups.push(async () => { work.resolve(); await lifecycle.shutdown(); });
     await lifecycle.start();
@@ -417,9 +422,11 @@ describe("desktop lifecycle", () => {
   it("closes promptly even when an idle or preconnect TCP socket stays open", async () => {
     const dir = await mkdtemp(join(tmpdir(), "cadence-lifecycle-socket-"));
     cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const provisioned = await provisionTestDatabase();
+    cleanups.push(() => provisioned.cleanup());
     const { createConnection } = await import("node:net");
     const backend = await startServer({ token: "desktop-token", onLockLost: vi.fn() }, {
-      cfg: config(process.env, { dataDir: dir }), workers: false, probeProviders: false,
+      cfg: config(process.env, { dataDir: dir, db: provisioned.dbConfig }), workers: false, probeProviders: false,
     });
     cleanups.push(() => backend.close().catch(() => {}));
     const socket = createConnection({ host: "127.0.0.1", port: backend.port });
@@ -437,11 +444,13 @@ describe("desktop lifecycle", () => {
     await lock.release();
   });
 
-  it("retains runtime ownership and SQLite until an in-flight HTTP media deletion finishes past the 1s socket reaper", async () => {
+  it("retains runtime ownership and database until an in-flight HTTP media deletion finishes past the 1s socket reaper", async () => {
     const dir = await mkdtemp(join(tmpdir(), "cadence-lifecycle-http-drain-"));
     cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const provisioned = await provisionTestDatabase();
+    cleanups.push(() => provisioned.cleanup());
     const backend = await startServer({ token: "desktop-token", onLockLost: vi.fn() }, {
-      cfg: config(process.env, { dataDir: dir }), workers: false, probeProviders: false,
+      cfg: config(process.env, { dataDir: dir, db: provisioned.dbConfig }), workers: false, probeProviders: false,
     });
     cleanups.push(() => backend.close().catch(() => {}));
     const headers = {

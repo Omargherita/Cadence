@@ -4,16 +4,19 @@ import { once } from "node:events";
 import { mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createConnection, createServer } from "node:net";
+import { createConnection, createServer, Socket } from "node:net";
 import * as runtimeLocks from "../server/runtime-lock.js";
+import * as dbClient from "../server/db/client.js";
 import { TakeWorker } from "../server/features/takes/worker.js";
 import { acquireRuntimeLock, RuntimeLockError, type RuntimeLock } from "../server/runtime-lock.js";
 import { buildApp } from "../server/app.js";
 import { config } from "../server/config.js";
-import { openDb } from "../server/db/index.js";
+import { acquireDbRuntimeLock, openDb } from "../server/db/index.js";
 import { MediaStore } from "../server/features/piano/media-store.js";
 import { PreviewService } from "../server/features/piano/previews.js";
 import { runProcess } from "../server/providers/process.js";
+import * as processModule from "../server/providers/process.js";
+import { provisionTestDatabase } from "./db-provision.js";
 import { fixture, midi, passage, pdf, analysis } from "./helpers.js";
 
 const clean: (() => Promise<unknown>)[] = [];
@@ -27,20 +30,26 @@ async function directory() {
   clean.push(() => rm(dir, { recursive: true, force: true }));
   return dir;
 }
+async function provisionDb() {
+  const provisioned = await provisionTestDatabase();
+  clean.push(() => provisioned.cleanup());
+  return provisioned;
+}
 const moduleUrl = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
 
 // Real Node processes, with IPC for ordering instead of startup sleeps. The app
 // deliberately has no workers/probes so only startup recovery can mutate data.
-function launch(dir: string, mode = "app", port = 0) {
+function launch(dir: string, mode = "app", port = 0, database?: string) {
   const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", `
     import { acquireRuntimeLock } from ${moduleUrl("../server/runtime-lock.ts")};
     import { buildApp } from ${moduleUrl("../server/app.ts")};
     import { config } from ${moduleUrl("../server/config.ts")};
     const [dir, mode, port] = process.argv.slice(1);
+    const cfg = config(process.env, { dataDir: dir });
     try {
       if (mode === 'fatal') {
         const { app } = await buildApp({
-          cfg: config({ CADENCE_DATA_DIR: dir }), workers: false, probeProviders: false,
+          cfg, workers: false, probeProviders: false,
           onLockLost() {
             process.exitCode = 1;
             void app.close().then(() => { process.disconnect(); });
@@ -53,7 +62,7 @@ function launch(dir: string, mode = "app", port = 0) {
         process.send({ kind: 'ready' });
         process.once('message', async () => { await lock.release(); process.disconnect(); });
       } else {
-        const { app } = await buildApp({ cfg: config({ CADENCE_DATA_DIR: dir }), workers: false, probeProviders: false });
+        const { app } = await buildApp({ cfg, workers: false, probeProviders: false });
         if (mode === 'bind') {
           process.send({ kind: 'ready' });
           await new Promise(resolve => process.once('message', resolve));
@@ -68,7 +77,13 @@ function launch(dir: string, mode = "app", port = 0) {
       process.exitCode = 1;
       process.disconnect();
     }
-  `, dir, mode, String(port)], { stdio: ["ignore", "pipe", "pipe", "ipc"] });
+  `, dir, mode, String(port)], {
+    stdio: ["ignore", "pipe", "pipe", "ipc"],
+    env: {
+      ...process.env,
+      ...(database ? { CADENCE_DB_DATABASE: database } : {}),
+    },
+  });
   let diagnostics = "";
   child.stdout!.on("data", (chunk) => { diagnostics += chunk; });
   child.stderr!.on("data", (chunk) => { diagnostics += chunk; });
@@ -89,7 +104,7 @@ function launch(dir: string, mode = "app", port = 0) {
     exited,
     async message() {
       return messages.length ? messages.shift() : new Promise<any>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error(`Child timed out: ${diagnostics}`)), 10000);
+        const timer = setTimeout(() => reject(new Error(`Child timed out: ${diagnostics}`)), 12000);
         waiters.push((value) => { clearTimeout(timer); resolve(value); });
       });
     },
@@ -123,14 +138,13 @@ it("rejects concurrent canonical path aliases and makes release idempotent", asy
 async function seedInFlight(f: Awaited<ReturnType<typeof fixture>>) {
   const piece = await f.piece();
   const take = await f.takes.upload(piece.id, "midi", midi, passage);
-  f.db.prepare("UPDATE takes SET analysis_status='running' WHERE id=?").run(take.id);
+  await f.db.execute("UPDATE dbo.takes SET analysis_status = 'running' WHERE id = @p0;", [take.id]);
   const staged = join(f.dir, "media/takes/.staging-owned-upload");
   await writeFile(staged, "unfinished owner upload");
   const snapshot = async () => ({
-    db: await readFile(join(f.dir, "db/app.db")),
-    wal: await readFile(join(f.dir, "db/app.db-wal")),
-    takes: f.db.prepare("SELECT * FROM takes").all(),
-    media: f.db.prepare("SELECT * FROM media_assets").all(),
+    pieces: await f.db.query("SELECT * FROM dbo.pieces ORDER BY id;"),
+    takes: await f.db.query("SELECT * FROM dbo.takes ORDER BY id;"),
+    media: await f.db.query("SELECT * FROM dbo.media_assets ORDER BY id;"),
     staged: await readFile(staged),
   });
   return { snapshot, before: await snapshot() };
@@ -139,11 +153,11 @@ async function seedInFlight(f: Awaited<ReturnType<typeof fixture>>) {
 it("rejects a second launch on a different port before DB, staged media, or take recovery changes", async () => {
   const f = await fixture();
   clean.push(f.close);
-  const owner = launch(f.dir);
+  const owner = launch(f.dir, "app", 0, f.database);
   const ready = await owner.message();
   expect(ready.kind).toBe("ready");
   const state = await seedInFlight(f);
-  const contender = launch(f.dir, "app", ready.port + 1);
+  const contender = launch(f.dir, "app", ready.port + 1, f.database);
   expect(await contender.message()).toMatchObject({ kind: "error", name: "RuntimeLockError" });
   await contender.exited;
   expect(contender.child.exitCode).toBe(1);
@@ -172,12 +186,12 @@ it("closes after EADDRINUSE and lets another process immediately acquire without
   const port = (server.address() as { port: number }).port;
   const f = await fixture();
   clean.push(f.close);
-  const owner = launch(f.dir, "bind", port);
+  const owner = launch(f.dir, "bind", port, f.database);
   expect(await owner.message()).toMatchObject({ kind: "ready" });
   // Seed after initialization: neither a rejected contender nor failed listen
   // may recover the owner's still-running take or sweep its staged upload.
   const state = await seedInFlight(f);
-  const contender = launch(f.dir, "app", port + 1);
+  const contender = launch(f.dir, "app", port + 1, f.database);
   expect(await contender.message()).toMatchObject({ name: "RuntimeLockError" });
   await contender.exited;
   expect(await state.snapshot()).toEqual(state.before);
@@ -203,9 +217,15 @@ it("releases the kernel lock after SIGKILL of its parent", async () => {
 
 it("owns the lock for injected DBs, releases on close, and permits explicit opt-out", async () => {
   const dir = await directory();
-  const db = openDb(join(dir, "db/app.db"));
-  clean.push(async () => { if (db.open) db.close(); });
-  const options = { cfg: config({ CADENCE_DATA_DIR: dir }), db, workers: false, probeProviders: false };
+  const provisioned = await provisionDb();
+  const db = await openDb(provisioned.dbConfig);
+  clean.push(async () => { if (db.open) await db.close(); });
+  const options = {
+    cfg: config(process.env, { dataDir: dir, db: provisioned.dbConfig }),
+    db,
+    workers: false,
+    probeProviders: false,
+  };
   const first = await buildApp(options);
   clean.push(() => first.app.close());
   await expect(buildApp(options)).rejects.toBeInstanceOf(RuntimeLockError);
@@ -213,10 +233,13 @@ it("owns the lock for injected DBs, releases on close, and permits explicit opt-
   clean.push(() => optedOut.app.close());
   await optedOut.app.close();
   await expect(acquireRuntimeLock(dir)).rejects.toBeInstanceOf(RuntimeLockError);
+  await expect(acquireDbRuntimeLock(provisioned.dbConfig)).rejects.toBeInstanceOf(RuntimeLockError);
   await first.app.close();
   expect(db.open).toBe(true);
   const next = await acquireRuntimeLock(dir);
   await next.release();
+  const nextDb = await acquireDbRuntimeLock(provisioned.dbConfig);
+  await nextDb.release();
   const unlocked = await buildApp({ ...options, runtimeLock: false });
   clean.push(() => unlocked.app.close());
   const alongside = await acquireRuntimeLock(dir);
@@ -224,14 +247,38 @@ it("owns the lock for injected DBs, releases on close, and permits explicit opt-
   await unlocked.app.close();
 });
 
+it("rejects two separate data directories sharing the same SQL Server database", async () => {
+  const dir1 = await directory();
+  const dir2 = await directory();
+  const provisioned = await provisionDb();
+  const cfg1 = config(process.env, { dataDir: dir1, db: provisioned.dbConfig });
+  const cfg2 = config(process.env, { dataDir: dir2, db: provisioned.dbConfig });
+
+  const first = await buildApp({ cfg: cfg1, workers: false, probeProviders: false });
+  clean.push(() => first.app.close());
+
+  await expect(
+    buildApp({ cfg: cfg2, workers: false, probeProviders: false }),
+  ).rejects.toBeInstanceOf(RuntimeLockError);
+
+  // dir2's file lock must be cleanly released on failure, while first keeps DB ownership.
+  const dir2Lock = await acquireRuntimeLock(dir2);
+  await dir2Lock.release();
+  expect((await first.app.inject({ method: "GET", url: "/api/v2/health" })).statusCode).toBe(200);
+});
+
 it("releases ownership and internally opened DBs if initialization throws", async () => {
   const dir = await directory();
+  const provisioned = await provisionDb();
+  const cfg = config(process.env, { dataDir: dir, db: provisioned.dbConfig });
   const closed = vi.spyOn(MediaStore.prototype, "init").mockRejectedValueOnce(new Error("media init failed"));
-  await expect(buildApp({ cfg: config({ CADENCE_DATA_DIR: dir }), probeProviders: false, workers: false })).rejects.toThrow("media init failed");
+  await expect(buildApp({ cfg, probeProviders: false, workers: false })).rejects.toThrow("media init failed");
   closed.mockRestore();
   const next = await acquireRuntimeLock(dir);
   await next.release();
-  const system = await buildApp({ cfg: config({ CADENCE_DATA_DIR: dir }), probeProviders: false, workers: false });
+  const nextDb = await acquireDbRuntimeLock(provisioned.dbConfig);
+  await nextDb.release();
+  const system = await buildApp({ cfg, probeProviders: false, workers: false });
   clean.push(() => system.app.close());
   await system.app.close();
   expect(system.db.open).toBe(false);
@@ -257,13 +304,17 @@ it.each(["SIGTERM", "SIGINT", "SIGHUP"] as const)(
   "keeps ownership through %s while app.close drains a worker",
   async (signal) => {
     const dir = await directory();
+    const provisioned = await provisionDb();
     const holder = captureLock();
     const started = gate(), drain = gate();
     vi.spyOn(TakeWorker.prototype, "tick").mockImplementation(async () => {
       started.resolve();
       await drain.promise;
     });
-    const system = await buildApp({ cfg: config({ CADENCE_DATA_DIR: dir }), probeProviders: false });
+    const system = await buildApp({
+      cfg: config(process.env, { dataDir: dir, db: provisioned.dbConfig }),
+      probeProviders: false,
+    });
     clean.push(async () => { drain.resolve(); await system.app.close(); });
     await system.app.ready();
     await started.promise;
@@ -283,6 +334,8 @@ it.each(["SIGTERM", "SIGINT", "SIGHUP"] as const)(
     expect(holder().held).toBe(false);
     const next = await acquireRuntimeLock(dir);
     await next.release();
+    const nextDb = await acquireDbRuntimeLock(provisioned.dbConfig);
+    await nextDb.release();
   },
 );
 
@@ -309,18 +362,20 @@ it("reports unexpected holder death once and keeps explicit release quiet", asyn
 
 it("fences HTTP, closes the owned DB, and stops worker mutations immediately on lock loss", async () => {
   const dir = await directory();
+  const provisioned = await provisionDb();
   const holder = captureLock();
   const started = gate(), resume = gate(), lost = gate(), allowClose = gate();
   const tick = vi.spyOn(TakeWorker.prototype, "tick").mockImplementation(async () => {
     started.resolve();
     await resume.promise;
-    system.db.prepare("INSERT INTO lock_loss_probe VALUES (1)").run();
+    await system.db.execute("INSERT INTO dbo.lock_loss_probe (value) VALUES (1);");
   });
   const system = await buildApp({
-    cfg: config({ CADENCE_DATA_DIR: dir }), probeProviders: false,
+    cfg: config(process.env, { dataDir: dir, db: provisioned.dbConfig }),
+    probeProviders: false,
     onLockLost: lost.resolve,
   });
-  system.db.exec("CREATE TABLE lock_loss_probe (value INTEGER)");
+  await system.db.execute("CREATE TABLE dbo.lock_loss_probe (value INT NOT NULL);");
   await system.app.ready();
   const close = system.app.close.bind(system.app);
   // Delay transport shutdown to exercise the request fence independently of
@@ -331,7 +386,7 @@ it("fences HTTP, closes the owned DB, and stops worker mutations immediately on 
   process.kill(holder().pid!, "SIGKILL");
   await lost.promise;
   expect(system.db.open).toBe(false);
-  expect(() => system.db.prepare("SELECT 1")).toThrow();
+  await expect(system.db.query("SELECT 1 AS n;")).rejects.toThrow();
   expect(closing).toHaveBeenCalledTimes(1);
   const response = await system.app.inject({ method: "GET", url: "/api/v2/tasks" });
   expect(response.statusCode).toBe(503);
@@ -339,16 +394,228 @@ it("fences HTTP, closes the owned DB, and stops worker mutations immediately on 
   resume.resolve();
   await new Promise((resolve) => setTimeout(resolve, 1100));
   expect(tick).toHaveBeenCalledTimes(1);
-  const observer = openDb(join(dir, "db/app.db"));
+  const observer = await openDb(provisioned.dbConfig, { skipMigrations: true });
   try {
-    expect(observer.prepare("SELECT * FROM lock_loss_probe").all()).toEqual([]);
-  } finally { observer.close(); }
+    expect(await observer.query("SELECT * FROM dbo.lock_loss_probe;")).toEqual([]);
+  } finally { await observer.close(); }
   allowClose.resolve();
   await close();
 });
 
+it("fences HTTP, closes owned DB, fires onLost, and stops mutations on SQL Server runtime lock loss", async () => {
+  const dir = await directory();
+  const provisioned = await provisionDb();
+
+  const clientSockets: Socket[] = [];
+  const upstreamSockets: Socket[] = [];
+  const proxyServer = createServer((clientSocket) => {
+    clientSockets.push(clientSocket);
+    const upstream = new Socket();
+    upstreamSockets.push(upstream);
+    upstream.connect(provisioned.dbConfig.port, provisioned.dbConfig.server);
+    clientSocket.pipe(upstream);
+    upstream.pipe(clientSocket);
+    clientSocket.on("error", () => upstream.destroy());
+    upstream.on("error", () => clientSocket.destroy());
+  });
+  await new Promise<void>((resolve) => proxyServer.listen(0, "127.0.0.1", resolve));
+  clean.push(() => new Promise<void>((resolve) => {
+    for (const s of [...clientSockets, ...upstreamSockets]) s.destroy();
+    proxyServer.close(() => resolve());
+  }));
+  const proxyPort = (proxyServer.address() as { port: number }).port;
+
+  const originalAcquireDbLock = dbClient.acquireDbRuntimeLock;
+  vi.spyOn(dbClient, "acquireDbRuntimeLock").mockImplementation((cfg, opts) =>
+    originalAcquireDbLock({ ...cfg, server: "127.0.0.1", port: proxyPort }, opts),
+  );
+
+  const started = gate(), resume = gate(), lost = gate(), allowClose = gate();
+  const tick = vi.spyOn(TakeWorker.prototype, "tick").mockImplementation(async () => {
+    started.resolve();
+    await resume.promise;
+    await system.db.execute("INSERT INTO dbo.db_lock_loss_probe (value) VALUES (1);");
+  });
+
+  const system = await buildApp({
+    cfg: config(process.env, { dataDir: dir, db: provisioned.dbConfig }),
+    probeProviders: false,
+    onLockLost: lost.resolve,
+  });
+  await system.db.execute("CREATE TABLE dbo.db_lock_loss_probe (value INT NOT NULL);");
+  await system.app.ready();
+
+  const close = system.app.close.bind(system.app);
+  const closing = vi.spyOn(system.app as { close: () => Promise<void> }, "close")
+    .mockImplementation(() => allowClose.promise.then(() => close()));
+  clean.push(async () => { resume.resolve(); allowClose.resolve(); await close(); });
+
+  await started.promise;
+
+  // Drop ONLY the pinned sp_getapplock TCP connection, simulating DB runtime lock loss.
+  expect(clientSockets.length).toBeGreaterThanOrEqual(1);
+  for (const s of [...clientSockets, ...upstreamSockets]) s.destroy();
+
+  await lost.promise;
+  expect(system.db.open).toBe(false);
+  await expect(system.db.query("SELECT 1 AS n;")).rejects.toThrow();
+  expect(closing).toHaveBeenCalledTimes(1);
+
+  const response = await system.app.inject({ method: "GET", url: "/api/v2/tasks" });
+  expect(response.statusCode).toBe(503);
+  expect(response.json()).toEqual({ error: "Runtime lock lost" });
+
+  resume.resolve();
+  await new Promise((resolve) => setTimeout(resolve, 1100));
+  expect(tick).toHaveBeenCalledTimes(1);
+
+  const observer = await openDb(provisioned.dbConfig, { skipMigrations: true });
+  try {
+    expect(await observer.query("SELECT * FROM dbo.db_lock_loss_probe;")).toEqual([]);
+  } finally {
+    await observer.close();
+  }
+  allowClose.resolve();
+  await close();
+});
+
+it("aborts suspended buildApp preview and media work on SQL Server runtime lock loss without post-loss FS or DB mutations", async () => {
+  const dir = await directory();
+  const provisioned = await provisionDb();
+
+  const clientSockets: Socket[] = [];
+  const upstreamSockets: Socket[] = [];
+  const proxyServer = createServer((clientSocket) => {
+    clientSockets.push(clientSocket);
+    const upstream = new Socket();
+    upstreamSockets.push(upstream);
+    upstream.connect(provisioned.dbConfig.port, provisioned.dbConfig.server);
+    clientSocket.pipe(upstream);
+    upstream.pipe(clientSocket);
+    clientSocket.on("error", () => upstream.destroy());
+    upstream.on("error", () => clientSocket.destroy());
+  });
+  await new Promise<void>((resolve) => proxyServer.listen(0, "127.0.0.1", resolve));
+  clean.push(() => new Promise<void>((resolve) => {
+    for (const s of [...clientSockets, ...upstreamSockets]) s.destroy();
+    proxyServer.close(() => resolve());
+  }));
+  const proxyPort = (proxyServer.address() as { port: number }).port;
+
+  const originalAcquireDbLock = dbClient.acquireDbRuntimeLock;
+  vi.spyOn(dbClient, "acquireDbRuntimeLock").mockImplementation((cfg, opts) =>
+    originalAcquireDbLock({ ...cfg, server: "127.0.0.1", port: proxyPort }, opts),
+  );
+
+  const lost = gate();
+  const system = await buildApp({
+    cfg: config(process.env, { dataDir: dir, db: provisioned.dbConfig }),
+    workers: false,
+    probeProviders: false,
+    onLockLost: lost.resolve,
+  });
+  const mediaPutResume = gate();
+  clean.push(async () => {
+    mediaPutResume.resolve();
+    await system.app.close();
+  });
+  await system.app.ready();
+
+  // Create a PDF piece so a preview job is queued.
+  const piece = await system.piano.create("Integrated DB lock loss PDF", {
+    filename: "score.pdf",
+    data: pdf(1),
+  });
+  const sheetsBefore = await readdir(join(dir, "media/sheets"));
+  const takesBefore = await readdir(join(dir, "media/takes"));
+
+  // Spy on processModule.runProcess (pdftoppm) so system.previews.runNext() suspends waiting for abort.
+  const renderStarted = gate();
+  let observedSignal: AbortSignal | undefined;
+  vi.spyOn(processModule, "runProcess").mockImplementationOnce(
+    (_cmd, _args, opts) =>
+      new Promise((_resolve, reject) => {
+        observedSignal = opts?.signal;
+        renderStarted.resolve();
+        if (opts?.signal?.aborted) {
+          reject(opts.signal.reason ?? new Error("aborted"));
+          return;
+        }
+        opts?.signal?.addEventListener(
+          "abort",
+          () => reject(opts.signal?.reason ?? new Error("aborted")),
+          { once: true },
+        );
+      }),
+  );
+
+  // Also suspend system.media.put wired through buildApp's ownershipSignal before writing/publishing.
+  const mediaPutSuspended = gate();
+  const realMediaPath = MediaStore.prototype.path;
+  vi.spyOn(MediaStore.prototype, "path").mockImplementation(async function (this: MediaStore, rel: string) {
+    const full = await realMediaPath.call(this, rel);
+    if (rel.startsWith("takes/.staging-")) {
+      mediaPutSuspended.resolve();
+      await mediaPutResume.promise;
+    }
+    return full;
+  });
+
+  const rendering = system.previews.runNext();
+  const renderingRejected = expect(rendering).rejects.toBeInstanceOf(RuntimeLockError);
+  await renderStarted.promise;
+
+  const mediaPut = system.media.put("take", "mid", midi, async () => "never-committed");
+  const mediaPutRejected = expect(mediaPut).rejects.toBeInstanceOf(RuntimeLockError);
+  await mediaPutSuspended.promise;
+
+  const piecePreviewDir = join(dir, "media/sheet-previews", piece.id);
+  const previewDirBefore = await readdir(piecePreviewDir);
+  expect(previewDirBefore.some((name) => name.endsWith(".png"))).toBe(false);
+  expect(previewDirBefore).toHaveLength(1);
+  expect(previewDirBefore[0]).toMatch(/^\.staging-/);
+
+  // Drop the pinned sp_getapplock TCP connection to simulate real SQL Server runtime lock loss.
+  expect(clientSockets.length).toBeGreaterThanOrEqual(1);
+  for (const s of [...clientSockets, ...upstreamSockets]) s.destroy();
+
+  await lost.promise;
+  expect(system.db.open).toBe(false);
+  expect(observedSignal?.aborted).toBe(true);
+  await renderingRejected;
+
+  mediaPutResume.resolve();
+  await mediaPutRejected;
+
+  // Subsequent attempts on buildApp's services after lock loss reject immediately without FS writes.
+  await expect(system.previews.runNext()).rejects.toBeInstanceOf(RuntimeLockError);
+  await expect(
+    system.media.put("sheet", "png", Buffer.from("post-loss"), async () => "never"),
+  ).rejects.toBeInstanceOf(RuntimeLockError);
+
+  const previewDirAfter = await readdir(piecePreviewDir);
+  expect(previewDirAfter).toEqual(previewDirBefore);
+  expect(previewDirAfter.some((name) => name.endsWith(".png"))).toBe(false);
+  expect(await readdir(join(piecePreviewDir, previewDirBefore[0]!))).toEqual([]);
+  expect(await readdir(join(dir, "media/sheets"))).toEqual(sheetsBefore);
+  expect(await readdir(join(dir, "media/takes"))).toEqual(takesBefore);
+
+  const observer = await openDb(provisioned.dbConfig, { skipMigrations: true });
+  try {
+    expect(
+      await observer.queryOne<{ status: string }>(
+        "SELECT status FROM dbo.piece_preview_jobs WHERE piece_id = @p0;",
+        [piece.id],
+      ),
+    ).toEqual({ status: "running" });
+  } finally {
+    await observer.close();
+  }
+});
+
 it("rejects startup if ownership disappears while initialization is awaiting", async () => {
   const dir = await directory();
+  const provisioned = await provisionDb();
   const holder = captureLock();
   const initializing = gate(), resume = gate(), lost = gate();
   const init = MediaStore.prototype.init;
@@ -358,7 +625,9 @@ it("rejects startup if ownership disappears while initialization is awaiting", a
     await resume.promise;
   });
   const building = buildApp({
-    cfg: config({ CADENCE_DATA_DIR: dir }), workers: false, probeProviders: false,
+    cfg: config(process.env, { dataDir: dir, db: provisioned.dbConfig }),
+    workers: false,
+    probeProviders: false,
     onLockLost: lost.resolve,
   });
   // Attach the rejection handler before killing the child.
@@ -373,7 +642,8 @@ it("rejects startup if ownership disappears while initialization is awaiting", a
 
 it("exits a live server non-zero cleanly when its holder is killed", async () => {
   const dir = await directory();
-  const owner = launch(dir, "fatal");
+  const provisioned = await provisionDb();
+  const owner = launch(dir, "fatal", 0, provisioned.database);
   const ready = await owner.message();
   expect(ready.kind).toBe("ready");
   expect((await fetch(`http://127.0.0.1:${ready.port}/api/v2/health`)).status).toBe(200);
@@ -387,6 +657,8 @@ it("exits a live server non-zero cleanly when its holder is killed", async () =>
   expect(owner.child.signalCode).toBeNull();
   const next = await acquireRuntimeLock(dir);
   await next.release();
+  const nextDb = await acquireDbRuntimeLock(provisioned.dbConfig);
+  await nextDb.release();
 });
 
 
@@ -414,7 +686,9 @@ it("fences a paused startup sweep after a new owner publishes ready media", asyn
     return result;
   });
   const building = buildApp({
-    cfg: config({ CADENCE_DATA_DIR: f.dir }), workers: false, probeProviders: false,
+    cfg: config(process.env, { dataDir: f.dir, db: f.dbConfig }),
+    workers: false,
+    probeProviders: false,
     onLockLost: lost.resolve,
   });
   const rejected = expect(building).rejects.toBeInstanceOf(RuntimeLockError);
@@ -425,14 +699,16 @@ it("fences a paused startup sweep after a new owner publishes ready media", asyn
   await holder().release(); // Local registry remains reserved until close.
   const next = await acquireRuntimeLock(f.dir);
   clean.push(() => next.release());
-  f.db.prepare("INSERT INTO media_assets VALUES (?,?,'ready','sheet',?)")
-    .run("new-owner-live", rel, new Date().toISOString());
+  await f.db.execute(
+    "INSERT INTO dbo.media_assets (id, relative_path, state, kind, created_at) VALUES (@p0, @p1, 'ready', 'sheet', @p2);",
+    ["new-owner-live", rel, new Date().toISOString()],
+  );
   await writeFile(join(f.dir, "media", rel), "new owner live media");
-  const before = f.db.prepare("SELECT * FROM media_assets").all();
+  const before = await f.db.query("SELECT * FROM dbo.media_assets ORDER BY id;");
   resume.resolve();
   await rejected;
   expect(await readFile(join(f.dir, "media", rel), "utf8")).toBe("new owner live media");
-  expect(f.db.prepare("SELECT * FROM media_assets").all()).toEqual(before);
+  expect(await f.db.query("SELECT * FROM dbo.media_assets ORDER BY id;")).toEqual(before);
   const quarantined = await readdir(join(f.dir, "media/.orphans"), { recursive: true });
   expect(quarantined.some((entry) => entry.endsWith("ownership-transfer.pdf"))).toBe(false);
 });
@@ -456,7 +732,10 @@ setInterval(() => {}, 1000);
   vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
   const media = new MediaStore(f.db, f.dir, lock.signal);
   const previews = new PreviewService(f.db, media, lock.signal);
-  const job = f.db.prepare("SELECT id FROM piece_preview_jobs WHERE piece_id=?").get(piece.id) as { id: string };
+  const job = (await f.db.queryOne<{ id: string }>(
+    "SELECT id FROM dbo.piece_preview_jobs WHERE piece_id = @p0;",
+    [piece.id],
+  ))!;
   const staging = join(f.dir, `media/sheet-previews/${piece.id}/.staging-${job.id}`);
   const rendering = previews.runNext();
   const rejected = expect(rendering).rejects.toBeInstanceOf(RuntimeLockError);
@@ -472,15 +751,19 @@ setInterval(() => {}, 1000);
   clean.push(() => next.release());
   // A new owner can remove the piece while retaining its own files; the old
   // renderer must neither update its job nor delete the whole piece directory.
-  if (deleted) f.db.prepare("DELETE FROM pieces WHERE id=?").run(piece.id);
+  if (deleted) await f.db.execute("DELETE FROM dbo.pieces WHERE id = @p0;", [piece.id]);
   await writeFile(join(staging, "new-owner"), "live");
-  const before = f.db.prepare("SELECT * FROM piece_preview_jobs").all();
-  const changes = f.db.prepare("SELECT total_changes() count").get();
+  const snapshot = async () => ({
+    pieces: await f.db.query("SELECT * FROM dbo.pieces ORDER BY id;"),
+    jobs: await f.db.query("SELECT * FROM dbo.piece_preview_jobs ORDER BY id;"),
+    pages: await f.db.query("SELECT * FROM dbo.piece_preview_pages ORDER BY piece_id, page_number;"),
+    media: await f.db.query("SELECT * FROM dbo.media_assets ORDER BY id;"),
+  });
+  const before = await snapshot();
   await rejected;
   expect(() => process.kill(pid, 0)).toThrow();
   expect(await readFile(join(staging, "new-owner"), "utf8")).toBe("live");
-  expect(f.db.prepare("SELECT * FROM piece_preview_jobs").all()).toEqual(before);
-  expect(f.db.prepare("SELECT total_changes() count").get()).toEqual(changes);
+  expect(await snapshot()).toEqual(before);
 });
 
 it("rejects an already aborted process signal before spawning", async () => {
@@ -560,12 +843,16 @@ it.each([
   ['malformed JSON', '{"title":'],
 ])("rejects an admitted HTTP request with %s completed after lock loss on an injected DB", async (_label, body) => {
   const dir = await directory();
-  const db = openDb(join(dir, "db/app.db"));
-  clean.push(async () => { if (db.open) db.close(); });
+  const provisioned = await provisionDb();
+  const db = await openDb(provisioned.dbConfig);
+  clean.push(async () => { if (db.open) await db.close(); });
   const holder = captureLock();
   const admitted = gate(), lost = gate(), allowClose = gate();
   const system = await buildApp({
-    cfg: config({ CADENCE_DATA_DIR: dir }), db, workers: false, probeProviders: false,
+    cfg: config(process.env, { dataDir: dir, db: provisioned.dbConfig }),
+    db,
+    workers: false,
+    probeProviders: false,
     onLockLost: lost.resolve,
   });
   // preParsing follows onRequest: admission is proven before killing the holder.
@@ -596,7 +883,6 @@ it.each([
     "Connection: close", "", "",
   ].join("\r\n") + body.slice(0, 1));
   await admitted.promise;
-  const changes = db.prepare("SELECT total_changes() count").get();
   process.kill(holder().pid!, "SIGKILL");
   await lost.promise;
   expect(db.open).toBe(true);
@@ -604,9 +890,8 @@ it.each([
   await finished;
   expect(response).toMatch(/^HTTP\/1\.1 503 /);
   expect(JSON.parse(response.split("\r\n\r\n")[1]!)).toEqual({ error: "Runtime lock lost" });
-  expect(db.prepare("SELECT * FROM tasks").all()).toEqual([]);
-  expect(db.prepare("SELECT * FROM task_events").all()).toEqual([]);
-  expect(db.prepare("SELECT total_changes() count").get()).toEqual(changes);
+  expect(await db.query("SELECT * FROM dbo.tasks;")).toEqual([]);
+  expect(await db.query("SELECT * FROM dbo.task_events;")).toEqual([]);
 });
 
 it("fences direct service DB mutations after lock loss with an injected DB", async () => {
@@ -614,24 +899,28 @@ it("fences direct service DB mutations after lock loss with an injected DB", asy
   clean.push(f.close);
   const holder = captureLock(), lost = gate();
   const system = await buildApp({
-    cfg: config({ CADENCE_DATA_DIR: f.dir }), db: f.db, workers: false, probeProviders: false,
+    cfg: config(process.env, { dataDir: f.dir, db: f.dbConfig }),
+    db: f.db,
+    workers: false,
+    probeProviders: false,
     onLockLost: lost.resolve,
   });
   clean.push(() => system.app.close());
   const piece = await system.piano.create("Study", { filename: "score.pdf", data: pdf(1) });
   const take = await system.takes.upload(piece.id, "midi", midi, passage);
-  const report = system.reports.enqueue("2026-01-03", "manual")!;
-  f.db.prepare("UPDATE weekly_reports SET status='succeeded' WHERE id=?").run(report);
-  const changes = f.db.prepare("SELECT total_changes() count").get();
-  const snapshot = () => Object.fromEntries([
-    "pieces", "takes", "media_assets", "improvement_points", "weekly_reports",
-    "piece_preview_jobs", "week_baselines",
-  ].map((table) => [table, f.db.prepare(`SELECT * FROM ${table}`).all()]));
-  const before = snapshot();
+  const report = (await system.reports.enqueue("2026-01-03", "manual"))!;
+  await f.db.execute("UPDATE dbo.weekly_reports SET status = 'succeeded' WHERE id = @p0;", [report]);
+  const snapshot = async () => Object.fromEntries(
+    await Promise.all([
+      "pieces", "takes", "media_assets", "improvement_points", "weekly_reports",
+      "piece_preview_jobs", "week_baselines",
+    ].map(async (table) => [table, await f.db.query(`SELECT * FROM dbo.${table} ORDER BY 1;`)] as const)),
+  );
+  const before = await snapshot();
   process.kill(holder().pid!, "SIGKILL");
   await lost.promise;
   expect(f.db.open).toBe(true);
-  const calls = [
+  const calls: Array<() => Promise<unknown>> = [
     () => system.takes.upload(piece.id, "midi", midi, passage),
     () => system.takes.commit(take.id, analysis, "unavailable_for_passage", []),
     () => system.takes.delete(take.id),
@@ -643,7 +932,6 @@ it("fences direct service DB mutations after lock loss with an injected DB", asy
   ];
   for (const call of calls) {
     await expect(Promise.resolve().then(call)).rejects.toBeInstanceOf(RuntimeLockError);
-    expect(f.db.prepare("SELECT total_changes() count").get()).toEqual(changes);
-    expect(snapshot()).toEqual(before);
+    expect(await snapshot()).toEqual(before);
   }
 });

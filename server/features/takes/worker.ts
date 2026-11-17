@@ -1,6 +1,6 @@
 import { assertSignalOwned } from "../../runtime-lock.js";
 import { analysisSchema, type Passage } from "../../../shared/types.js";
-import type { Db } from "../../db/index.js";
+import { TAKE_COLUMNS, type Db } from "../../db/index.js";
 import type { Config } from "../../config.js";
 import { runProcess } from "../../providers/process.js";
 import { MediaStore } from "../piano/media-store.js";
@@ -8,6 +8,7 @@ import { PreviewService, type Piece } from "../piano/previews.js";
 import { selectScoreCoverage } from "../piano/coverage.js";
 import { TeacherService } from "../teacher/service.js";
 import { type Take, TakeService } from "./service.js";
+const takeColumnsSql = TAKE_COLUMNS.join(", ");
 export class TakeWorker {
   private busy = false;
   constructor(
@@ -24,19 +25,19 @@ export class TakeWorker {
     return this.database;
   }
 
-  recover() {
-    this.db
-      .prepare(
-        "UPDATE takes SET analysis_status='queued' WHERE analysis_status='running'",
-      )
-      .run();
+  async recover() {
+    await this.db.execute(
+      "UPDATE dbo.takes SET analysis_status = N'queued' WHERE analysis_status = N'running';",
+      [],
+      this.signal,
+    );
   }
-  private exists(take: Take) {
-    return !!this.db
-      .prepare(
-        "SELECT 1 FROM takes t JOIN pieces p ON p.id=t.piece_id WHERE t.id=? AND p.id=?",
-      )
-      .get(take.id, take.piece_id);
+  private async exists(take: Take) {
+    return !!(await this.db.queryOne(
+      "SELECT 1 AS present FROM dbo.takes t INNER JOIN dbo.pieces p ON p.id = t.piece_id WHERE t.id = @p0 AND p.id = @p1;",
+      [take.id, take.piece_id],
+      this.signal,
+    ));
   }
   async tick() {
     assertSignalOwned(this.signal);
@@ -44,24 +45,30 @@ export class TakeWorker {
     this.busy = true;
     let take: Take | undefined;
     try {
-      take = this.db
-        .transaction(() => {
-          const t = this.db
-            .prepare(
-              "SELECT * FROM takes WHERE analysis_status='queued' ORDER BY created_at,take_number LIMIT 1",
-            )
-            .get() as Take | undefined;
-          if (t)
-            this.db
-              .prepare("UPDATE takes SET analysis_status='running' WHERE id=?")
-              .run(t.id);
+      take = await this.db.transaction(
+        async (tx) => {
+          const t = await tx.queryOne<Take>(
+            `SELECT TOP 1 ${takeColumnsSql}
+             FROM dbo.takes WITH (UPDLOCK, ROWLOCK)
+             WHERE analysis_status = N'queued'
+             ORDER BY created_at, take_number;`,
+          );
+          if (t) {
+            await tx.execute(
+              "UPDATE dbo.takes SET analysis_status = N'running' WHERE id = @p0;",
+              [t.id],
+            );
+          }
           return t;
-        })
-        .immediate();
-      if (!take || !this.exists(take)) return;
-      const piece = this.db
-        .prepare("SELECT * FROM pieces WHERE id=?")
-        .get(take.piece_id) as Piece | undefined;
+        },
+        { signal: this.signal },
+      );
+      if (!take || !(await this.exists(take))) return;
+      const piece = await this.db.queryOne<Piece>(
+        "SELECT * FROM dbo.pieces WHERE id = @p0;",
+        [take.piece_id],
+        this.signal,
+      );
       if (!piece) return;
       const passage = JSON.parse(take.passage_json) as Passage;
       const score = await selectScoreCoverage(
@@ -70,27 +77,29 @@ export class TakeWorker {
         this.previews,
         piece,
         passage,
+        this.signal,
       );
-      if (!this.exists(take)) return;
+      if (!(await this.exists(take))) return;
       const assetPath = async (assetId: string) => {
-        const row = this.db
-          .prepare(
-            "SELECT relative_path FROM media_assets WHERE id=? AND state='ready'",
-          )
-          .get(assetId) as { relative_path: string } | undefined;
+        const row = await this.db.queryOne<{ relative_path: string }>(
+          "SELECT relative_path FROM dbo.media_assets WHERE id = @p0 AND state = N'ready';",
+          [assetId],
+          this.signal,
+        );
         if (!row) throw new Error("Missing committed take media");
         return this.media.path(row.relative_path);
       };
       const b =
-        this.takes.baseline(take) ?? this.takes.crossFormatBaseline(take);
+        (await this.takes.baseline(take)) ??
+        (await this.takes.crossFormatBaseline(take));
       const path = await assetPath(take.asset_id);
-      if (!this.exists(take)) return;
+      if (!(await this.exists(take))) return;
       const baselinePath = b
         ? await assetPath(b.asset_id).catch(
             () => "/nonexistent/cadence-baseline-missing",
           )
         : null;
-      if (!this.exists(take)) return;
+      if (!(await this.exists(take))) return;
       const { stdout } = await runProcess(
         this.cfg.python,
         [this.cfg.analyzer],
@@ -107,7 +116,7 @@ export class TakeWorker {
           }),
         },
       );
-      if (!this.exists(take)) return;
+      if (!(await this.exists(take))) return;
       const analysis = analysisSchema.parse(JSON.parse(stdout));
       let mutations: Awaited<ReturnType<TeacherService["ask"]>>["mutations"] =
         [];
@@ -125,22 +134,32 @@ export class TakeWorker {
         );
         mutations = response.mutations;
       } catch (error) {
-        if (!this.exists(take)) return;
+        if (!(await this.exists(take))) return;
         teacherError = error instanceof Error ? error.message : String(error);
       }
-      if (!this.exists(take)) return;
-      this.takes.commit(
-        take.id, analysis, score.coverage, mutations,
+      if (!(await this.exists(take))) return;
+      await this.takes.commit(
+        take.id,
+        analysis,
+        score.coverage,
+        mutations,
         teacherError === undefined ? [] : [`teacher_failed:${teacherError}`],
         teacherError,
       );
     } catch (e) {
-      if (!this.signal?.aborted && take && this.exists(take))
-        this.db
-          .prepare(
-            "UPDATE takes SET analysis_status='failed',error=?,applied_to_points=0,applied_reason='analysis_failed' WHERE id=? AND analysis_status!='succeeded' AND EXISTS (SELECT 1 FROM pieces WHERE pieces.id=takes.piece_id)",
-          )
-          .run(String(e), take.id);
+      if (!this.signal?.aborted && take && (await this.exists(take)))
+        await this.db.execute(
+          `UPDATE dbo.takes
+           SET analysis_status = N'failed',
+               error = @p0,
+               applied_to_points = 0,
+               applied_reason = N'analysis_failed'
+           WHERE id = @p1
+             AND analysis_status <> N'succeeded'
+             AND EXISTS (SELECT 1 FROM dbo.pieces WHERE dbo.pieces.id = dbo.takes.piece_id);`,
+          [String(e), take.id],
+          this.signal,
+        );
     } finally {
       this.busy = false;
     }

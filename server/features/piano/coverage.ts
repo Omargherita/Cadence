@@ -1,5 +1,5 @@
 import type { Coverage, Passage } from "../../../shared/types.js";
-import type { Db } from "../../db/index.js";
+import type { DbExecutor } from "../../db/index.js";
 import { MediaStore } from "./media-store.js";
 import type { ScoreMeasure } from "./musicxml.js";
 import { type Piece, PreviewService, validImage } from "./previews.js";
@@ -26,11 +26,12 @@ export function parsePages(
   return [...pages].sort((a, b) => a - b);
 }
 export async function selectScoreCoverage(
-  db: Db,
+  db: DbExecutor,
   media: MediaStore,
   previews: PreviewService,
   piece: Piece,
   passage: Passage,
+  signal?: AbortSignal,
 ): Promise<ScoreContext> {
   const unavailable: ScoreContext = {
     coverage: "unavailable_for_passage",
@@ -54,14 +55,17 @@ export async function selectScoreCoverage(
       end > piece.total_measures
     )
       return unavailable;
-    const rows = db
-      .prepare(
-        "SELECT measure_number,content_json FROM piece_score_measures WHERE piece_id=? AND measure_number BETWEEN ? AND ? ORDER BY measure_number",
-      )
-      .all(piece.id, start, end) as {
+    const rows = await db.query<{
       measure_number: number;
       content_json: string;
-    }[];
+    }>(
+      `SELECT measure_number, content_json
+       FROM dbo.piece_score_measures
+       WHERE piece_id = @p0 AND measure_number BETWEEN @p1 AND @p2
+       ORDER BY measure_number;`,
+      [piece.id, start, end],
+      signal,
+    );
     if (
       rows.length !== end - start + 1 ||
       rows.some((r, i) => r.measure_number !== start + i)
@@ -93,14 +97,15 @@ export async function selectScoreCoverage(
   }
   if (piece.file_type === "image") {
     if (!isFullPiece && passage.scorePages !== "1") return unavailable;
-    const asset = db
-      .prepare(
-        "SELECT relative_path FROM media_assets WHERE id=? AND state='ready'",
-      )
-      .get(piece.sheet_asset_id) as { relative_path: string } | undefined;
+    if (!piece.sheet_asset_id) return unavailable;
+    const asset = await db.queryOne<{ relative_path: string }>(
+      "SELECT relative_path FROM dbo.media_assets WHERE id = @p0 AND state = N'ready';",
+      [piece.sheet_asset_id],
+      signal,
+    );
     if (!asset) return unavailable;
     const path = await media.path(asset.relative_path);
-    if (!(await validImage(path))) return unavailable;
+    if (!(await validImage(path, false, signal))) return unavailable;
     return { coverage: "visual_pages_verified", images: [path], measures: [] };
   }
   return unavailable;

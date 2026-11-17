@@ -8,7 +8,7 @@ import {
   type Coverage,
   telemetrySchema,
 } from "../../../shared/types.js";
-import { type Db, immediate, now } from "../../db/index.js";
+import { type Db, type DbExecutor, now, TAKE_COLUMNS } from "../../db/index.js";
 import { MediaStore } from "../piano/media-store.js";
 import { eligibleMutation } from "./policy.js";
 export class PreflightError extends Error {
@@ -75,6 +75,8 @@ export function passageKey(p: Passage) {
   });
 }
 
+const takeColumnsSql = TAKE_COLUMNS.join(", ");
+
 export type Take = {
   id: string;
   piece_id: string;
@@ -86,13 +88,24 @@ export type Take = {
   analysis_status: string;
   comparability: string | null;
   telemetry_json: string | null;
+  analysis_json: string | null;
+  score_coverage: string | null;
+  applied_to_points: number;
+  applied_reason: string | null;
+  conflict_notes_json: string;
+  error: string | null;
+  created_at: string;
 };
 export class TakeService {
   constructor(
-    private db: Db,
+    private database: Db,
     private media: MediaStore,
     private signal?: AbortSignal,
   ) {}
+  private get db() {
+    assertSignalOwned(this.signal);
+    return this.database;
+  }
   async upload(
     pieceId: string,
     type: "midi" | "mp3",
@@ -110,21 +123,22 @@ export class TakeService {
       "take",
       type === "midi" ? "mid" : "mp3",
       data,
-      (assetId) => {
+      async (tx, assetId) => {
         assertSignalOwned(this.signal);
-        // MediaStore commit uses BEGIN IMMEDIATE; counter and row are in that transaction.
-        const piece = this.db
-          .prepare(
-            "UPDATE pieces SET next_take_number=next_take_number+1 WHERE id=? RETURNING next_take_number-1 number",
-          )
-          .get(pieceId) as { number: number } | undefined;
+        // MediaStore commit runs inside SERIALIZABLE tx; counter and row commit atomically.
+        const piece = await tx.queryOne<{ number: number }>(
+          `UPDATE dbo.pieces
+           SET next_take_number = next_take_number + 1
+           OUTPUT INSERTED.next_take_number - 1 AS number
+           WHERE id = @p0;`,
+          [pieceId],
+        );
         if (!piece) throw new Error("Piece not found");
         const id = randomUUID();
-        this.db
-          .prepare(
-            "INSERT INTO takes(id,piece_id,take_number,file_type,asset_id,passage_key,passage_json,analysis_status,created_at) VALUES(?,?,?,?,?,?,?,'queued',?)",
-          )
-          .run(
+        await tx.execute(
+          `INSERT INTO dbo.takes (id, piece_id, take_number, file_type, asset_id, passage_key, passage_json, analysis_status, created_at)
+           VALUES (@p0, @p1, @p2, @p3, @p4, @p5, @p6, N'queued', @p7);`,
+          [
             id,
             pieceId,
             piece.number,
@@ -133,37 +147,69 @@ export class TakeService {
             passageKey(passage),
             JSON.stringify(passage),
             now(),
-          );
-        return this.get(id)!;
+          ],
+        );
+        return (await this.getTx(tx, id))!;
       },
     );
   }
-  get(id: string) {
-    return this.db.prepare("SELECT * FROM takes WHERE id=?").get(id) as
-      Take | undefined;
+  async getTx(exec: DbExecutor, id: string): Promise<Take | undefined> {
+    return exec.queryOne<Take>(
+      `SELECT ${takeColumnsSql} FROM dbo.takes WHERE id = @p0;`,
+      [id],
+      this.signal,
+    );
   }
-  baseline(t: Take) {
-    return this.db
-      .prepare(
-        "SELECT * FROM takes WHERE piece_id=? AND take_number<? AND analysis_status='succeeded' AND comparability IN ('baseline','full') AND passage_key=? AND file_type=? ORDER BY take_number DESC LIMIT 1",
-      )
-      .get(t.piece_id, t.take_number, t.passage_key, t.file_type) as
-      Take | undefined;
+  async get(id: string): Promise<Take | undefined> {
+    return this.getTx(this.db, id);
   }
-  crossFormatBaseline(t: Take) {
-    return this.db
-      .prepare(
-        "SELECT * FROM takes WHERE piece_id=? AND take_number<? AND analysis_status='succeeded' AND comparability IN ('baseline','full') AND passage_key=? AND file_type!=? ORDER BY take_number DESC LIMIT 1",
-      )
-      .get(t.piece_id, t.take_number, t.passage_key, t.file_type) as
-      Take | undefined;
+  async baselineTx(exec: DbExecutor, t: Take): Promise<Take | undefined> {
+    return exec.queryOne<Take>(
+      `SELECT TOP 1 ${takeColumnsSql}
+       FROM dbo.takes
+       WHERE piece_id = @p0
+         AND take_number < @p1
+         AND analysis_status = N'succeeded'
+         AND comparability IN (N'baseline', N'full')
+         AND passage_key_hash = CONVERT(VARBINARY(32), HASHBYTES('SHA2_256', @p2))
+         AND passage_key = @p2
+         AND file_type = @p3
+       ORDER BY take_number DESC;`,
+      [t.piece_id, t.take_number, t.passage_key, t.file_type],
+      this.signal,
+    );
   }
-  private streak(t: Take, current: Telemetry) {
-    const rows = this.db
-      .prepare(
-        "SELECT * FROM takes WHERE piece_id=? AND take_number<? ORDER BY take_number DESC",
-      )
-      .all(t.piece_id, t.take_number) as Take[];
+  async baseline(t: Take): Promise<Take | undefined> {
+    return this.baselineTx(this.db, t);
+  }
+  async crossFormatBaselineTx(exec: DbExecutor, t: Take): Promise<Take | undefined> {
+    return exec.queryOne<Take>(
+      `SELECT TOP 1 ${takeColumnsSql}
+       FROM dbo.takes
+       WHERE piece_id = @p0
+         AND take_number < @p1
+         AND analysis_status = N'succeeded'
+         AND comparability IN (N'baseline', N'full')
+         AND passage_key_hash = CONVERT(VARBINARY(32), HASHBYTES('SHA2_256', @p2))
+         AND passage_key = @p2
+         AND file_type <> @p3
+       ORDER BY take_number DESC;`,
+      [t.piece_id, t.take_number, t.passage_key, t.file_type],
+      this.signal,
+    );
+  }
+  async crossFormatBaseline(t: Take): Promise<Take | undefined> {
+    return this.crossFormatBaselineTx(this.db, t);
+  }
+  private async streakTx(exec: DbExecutor, t: Take, current: Telemetry) {
+    const rows = await exec.query<Take>(
+      `SELECT ${takeColumnsSql}
+       FROM dbo.takes
+       WHERE piece_id = @p0 AND take_number < @p1
+       ORDER BY take_number DESC;`,
+      [t.piece_id, t.take_number],
+      this.signal,
+    );
     const result = [current];
     let expected = t.take_number - 1;
     for (const row of rows) {
@@ -184,7 +230,7 @@ export class TakeService {
     }
     return result;
   }
-  commit(
+  async commit(
     takeId: string,
     analysis: Analysis,
     coverage: Coverage,
@@ -193,139 +239,169 @@ export class TakeService {
     teacherError?: string,
   ) {
     assertSignalOwned(this.signal);
-    return immediate(this.db, () => {
-      const take = this.get(takeId);
-      if (!take) throw new Error("Take not found");
-      const piece = this.db
-        .prepare("SELECT last_applied_take_number FROM pieces WHERE id=?")
-        .get(take.piece_id) as { last_applied_take_number: number } | undefined;
-      if (!piece) throw new Error("Piece not found");
-      if (take.analysis_status === "succeeded") return;
-      const superseded =
-        take.take_number <= piece.last_applied_take_number ||
-        !!this.db
-          .prepare(
-            "SELECT 1 FROM takes WHERE piece_id=? AND take_number>? AND analysis_status='succeeded' LIMIT 1",
-          )
-          .get(take.piece_id, take.take_number);
-      const conflicts: string[] = [...notes];
-      let changed = 0;
-      if (!superseded) {
-        const b = this.baseline(take),
-          parsed = b
-            ? telemetrySchema.safeParse(JSON.parse(b.telemetry_json ?? "null"))
-            : null;
-        const evidence = {
-          type: take.file_type,
-          comparability: analysis.comparability,
-          coverage,
-          current: analysis.telemetry,
-          baseline: parsed?.success ? parsed.data : null,
-          streak:
-            analysis.comparability === "full"
-              ? this.streak(take, analysis.telemetry)
-              : [],
-        };
-        for (const mutation of mutations) {
-          if (!eligibleMutation(mutation, evidence)) {
-            conflicts.push(
-              `evidence_blocked:${mutation.facet}:${mutation.action}`,
-            );
-            continue;
-          }
-          if (mutation.action === "add") {
-            if (
-              this.db
-                .prepare(
-                  "SELECT 1 FROM improvement_points WHERE piece_id=? AND facet=? AND status='open'",
-                )
-                .get(take.piece_id, mutation.facet)
-            ) {
-              conflicts.push(`existing_open:${mutation.facet}`);
-              continue;
-            }
-            const result = this.db
-              .prepare(
-                "INSERT OR IGNORE INTO improvement_points VALUES(?,?,?,?,?,'open',1,?,?,?)",
-              )
-              .run(
-                randomUUID(),
-                take.piece_id,
-                mutation.category,
-                mutation.facet,
-                mutation.text,
-                take.id,
-                now(),
-                now(),
-              );
-            changed += result.changes;
-            if (!result.changes)
-              conflicts.push(`existing_open:${mutation.facet}`);
-          } else {
-            if (!mutation.pointId || !mutation.version) {
-              conflicts.push("missing_point_id_or_version");
-              continue;
-            }
-            const result = this.db
-              .prepare(
-                "UPDATE improvement_points SET text=?,status=?,version=version+1,source_take_id=?,updated_at=? WHERE id=? AND piece_id=? AND category=? AND facet=? AND version=? AND status='open'",
-              )
-              .run(
-                mutation.text,
-                mutation.action === "resolve" ? "resolved" : "open",
-                take.id,
-                now(),
-                mutation.pointId,
-                take.piece_id,
-                mutation.category,
-                mutation.facet,
-                mutation.version,
-              );
-            changed += result.changes;
-            if (!result.changes)
-              conflicts.push(
-                `version_or_identity_conflict:${mutation.pointId}`,
-              );
-          }
-        }
-        this.db
-          .prepare("UPDATE pieces SET last_applied_take_number=? WHERE id=?")
-          .run(take.take_number, take.piece_id);
-      }
-      this.db
-        .prepare(
-          "UPDATE takes SET analysis_status='succeeded',comparability=?,telemetry_json=?,analysis_json=?,score_coverage=?,applied_to_points=?,applied_reason=?,conflict_notes_json=?,error=NULL WHERE id=?",
-        )
-        .run(
-          analysis.comparability,
-          JSON.stringify(analysis.telemetry),
-          JSON.stringify(analysis),
-          coverage,
-          changed > 0 ? 1 : 0,
-          superseded
-            ? "superseded_by_watermark"
-            : analysis.comparability !== "full"
-              ? "comparability_blocked"
-              : teacherError !== undefined
-                ? "teacher_failed"
-                : changed
-                  ? "applied"
-                  : "no_eligible_mutations",
-          JSON.stringify(conflicts),
-          take.id,
+    return this.db.transaction(
+      async (tx) => {
+        const take = await tx.queryOne<Take>(
+          `SELECT ${takeColumnsSql} FROM dbo.takes WITH (UPDLOCK, HOLDLOCK) WHERE id = @p0;`,
+          [takeId],
         );
-    });
+        if (!take) throw new Error("Take not found");
+        const piece = await tx.queryOne<{ last_applied_take_number: number }>(
+          "SELECT last_applied_take_number FROM dbo.pieces WITH (UPDLOCK, HOLDLOCK) WHERE id = @p0;",
+          [take.piece_id],
+        );
+        if (!piece) throw new Error("Piece not found");
+        if (take.analysis_status === "succeeded") return;
+        const newerSucceeded = await tx.queryOne(
+          `SELECT TOP 1 1 AS present
+           FROM dbo.takes
+           WHERE piece_id = @p0 AND take_number > @p1 AND analysis_status = N'succeeded';`,
+          [take.piece_id, take.take_number],
+        );
+        const superseded =
+          take.take_number <= piece.last_applied_take_number || !!newerSucceeded;
+        const conflicts: string[] = [...notes];
+        let changed = 0;
+        if (!superseded) {
+          const b = await this.baselineTx(tx, take),
+            parsed = b
+              ? telemetrySchema.safeParse(JSON.parse(b.telemetry_json ?? "null"))
+              : null;
+          const evidence = {
+            type: take.file_type,
+            comparability: analysis.comparability,
+            coverage,
+            current: analysis.telemetry,
+            baseline: parsed?.success ? parsed.data : null,
+            streak:
+              analysis.comparability === "full"
+                ? await this.streakTx(tx, take, analysis.telemetry)
+                : [],
+          };
+          for (const mutation of mutations) {
+            if (!eligibleMutation(mutation, evidence)) {
+              conflicts.push(
+                `evidence_blocked:${mutation.facet}:${mutation.action}`,
+              );
+              continue;
+            }
+            if (mutation.action === "add") {
+              const existingOpen = await tx.queryOne(
+                `SELECT TOP 1 1 AS present
+                 FROM dbo.improvement_points WITH (UPDLOCK, HOLDLOCK)
+                 WHERE piece_id = @p0 AND facet = @p1 AND status = N'open';`,
+                [take.piece_id, mutation.facet],
+              );
+              if (existingOpen) {
+                conflicts.push(`existing_open:${mutation.facet}`);
+                continue;
+              }
+              const at = now();
+              const result = await tx.execute(
+                `INSERT INTO dbo.improvement_points (id, piece_id, category, facet, text, status, version, source_take_id, created_at, updated_at)
+                 VALUES (@p0, @p1, @p2, @p3, @p4, N'open', 1, @p5, @p6, @p7);`,
+                [
+                  randomUUID(),
+                  take.piece_id,
+                  mutation.category,
+                  mutation.facet,
+                  mutation.text,
+                  take.id,
+                  at,
+                  at,
+                ],
+              );
+              changed += result.rowsAffected;
+              if (!result.rowsAffected)
+                conflicts.push(`existing_open:${mutation.facet}`);
+            } else {
+              if (!mutation.pointId || !mutation.version) {
+                conflicts.push("missing_point_id_or_version");
+                continue;
+              }
+              const result = await tx.execute(
+                `UPDATE dbo.improvement_points
+                 SET text = @p0, status = @p1, version = version + 1, source_take_id = @p2, updated_at = @p3
+                 WHERE id = @p4 AND piece_id = @p5 AND category = @p6 AND facet = @p7 AND version = @p8 AND status = N'open';`,
+                [
+                  mutation.text,
+                  mutation.action === "resolve" ? "resolved" : "open",
+                  take.id,
+                  now(),
+                  mutation.pointId,
+                  take.piece_id,
+                  mutation.category,
+                  mutation.facet,
+                  mutation.version,
+                ],
+              );
+              changed += result.rowsAffected;
+              if (!result.rowsAffected)
+                conflicts.push(
+                  `version_or_identity_conflict:${mutation.pointId}`,
+                );
+            }
+          }
+          await tx.execute(
+            "UPDATE dbo.pieces SET last_applied_take_number = @p0 WHERE id = @p1;",
+            [take.take_number, take.piece_id],
+          );
+        }
+        await tx.execute(
+          `UPDATE dbo.takes
+           SET analysis_status = N'succeeded',
+               comparability = @p0,
+               telemetry_json = @p1,
+               analysis_json = @p2,
+               score_coverage = @p3,
+               applied_to_points = @p4,
+               applied_reason = @p5,
+               conflict_notes_json = @p6,
+               error = NULL
+           WHERE id = @p7;`,
+          [
+            analysis.comparability,
+            JSON.stringify(analysis.telemetry),
+            JSON.stringify(analysis),
+            coverage,
+            changed > 0 ? 1 : 0,
+            superseded
+              ? "superseded_by_watermark"
+              : analysis.comparability !== "full"
+                ? "comparability_blocked"
+                : teacherError !== undefined
+                  ? "teacher_failed"
+                  : changed
+                    ? "applied"
+                    : "no_eligible_mutations",
+            JSON.stringify(conflicts),
+            take.id,
+          ],
+        );
+      },
+      { signal: this.signal },
+    );
   }
   async delete(id: string) {
     assertSignalOwned(this.signal);
-    const take = this.get(id);
-    if (!take) return;
-    immediate(this.db, () => {
-      this.db.prepare("DELETE FROM takes WHERE id=?").run(id);
-      this.db
-        .prepare("UPDATE media_assets SET state='deleting' WHERE id=?")
-        .run(take.asset_id);
-    });
-    await this.media.remove(take.asset_id);
+    const assetId = await this.db.transaction(
+      async (tx) => {
+        const take = await this.getTx(tx, id);
+        if (!take) return undefined;
+        await tx.execute(
+          "UPDATE dbo.improvement_points SET source_take_id = NULL WHERE source_take_id = @p0;",
+          [id],
+        );
+        await tx.execute("DELETE FROM dbo.takes WHERE id = @p0;", [id]);
+        await tx.execute(
+          "UPDATE dbo.media_assets SET state = N'deleting' WHERE id = @p0;",
+          [take.asset_id],
+        );
+        return take.asset_id;
+      },
+      { signal: this.signal },
+    );
+    if (assetId === undefined) return;
+    await this.media.remove(assetId);
   }
 }

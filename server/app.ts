@@ -1,3 +1,4 @@
+import { ProactiveCoachingService, sessionIdentifier as sessionId } from "./features/piano/coaching.js";
 import { ProgressService } from "./features/piano/progress.js";
 import { StreakService } from "./features/piano/streak.js";
 import { isIP } from "node:net";
@@ -346,6 +347,7 @@ export async function buildApp(options: BuildOptions = {}) {
       takes = new TakeService(db, media, ownershipSignal, streak),
       teacher = new TeacherService(db, media, previews, providers, ownershipSignal);
     const progress = new ProgressService(db, media, previews, teacher, ownershipSignal);
+    const coaching = new ProactiveCoachingService(db, teacher, streak, cfg.tz, ownershipSignal);
     await teacher.init();
     const takeWorker = new TakeWorker(db, cfg, media, previews, takes, teacher, ownershipSignal);
     await takeWorker.recover();
@@ -453,6 +455,26 @@ export async function buildApp(options: BuildOptions = {}) {
       if (!piece) throw new HttpError(404, "Piece not found");
       return piece;
     }
+    app.post("/api/v2/pieces/:id/practice-sessions", async (req) => {
+      assertOwned();
+      const input = z.object({ sessionId }).parse(req.body);
+      return coaching.startSession(await progressPiece(req.params), input.sessionId);
+    });
+    app.post("/api/v2/practice-sessions/:id/respond", async (req) => {
+      assertOwned();
+      const { id } = z.object({ id: sessionId }).parse(req.params);
+      const { action, days } = z.object({
+        action: z.enum(["dismiss", "snooze"]),
+        days: z.union([z.literal(1), z.literal(3), z.literal(7)]).optional(),
+      }).parse(req.body);
+      return { session: await coaching.respond(id, action, days) };
+    });
+    app.post("/api/v2/points/:id/coaching/complete", async (req) => {
+      assertOwned();
+      const { id } = idParam.parse(req.params);
+      const input = z.object({ sessionId: sessionId.optional() }).parse(req.body ?? {});
+      return { streak: await coaching.completeExercise(id, input.sessionId) };
+    });
     app.get("/api/v2/pieces/:id/progress", async (req) =>
       progress.get(await progressPiece(req.params)),
     );
@@ -770,6 +792,7 @@ export async function buildApp(options: BuildOptions = {}) {
       takes,
       streak,
       progress,
+      coaching,
       teacher,
       takeWorker,
     };

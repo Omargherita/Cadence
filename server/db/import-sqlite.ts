@@ -40,9 +40,19 @@ export interface ImportSqliteResult {
   importedCounts: Record<AppTableName, number>;
 }
 
-const REQUIRED_V1_TABLES = [
-  "schema_migrations",
-  ...APP_TABLES,
+const LEGACY_SQLITE_TABLES = [
+  "tasks",
+  "task_events",
+  "week_baselines",
+  "weekly_reports",
+  "media_assets",
+  "pieces",
+  "piece_preview_jobs",
+  "piece_preview_pages",
+  "piece_score_measures",
+  "takes",
+  "improvement_points",
+  "teacher_requests",
 ] as const;
 
 function lstatSafe(targetPath: string) {
@@ -87,7 +97,7 @@ function readSqliteSnapshot(sqlitePath: string): {
       .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
       .all() as Array<{ name: string }>;
     const existingTables = new Set(existingTableRows.map((r) => r.name));
-    for (const required of REQUIRED_V1_TABLES) {
+    for (const required of ["schema_migrations", ...LEGACY_SQLITE_TABLES]) {
       if (!existingTables.has(required)) {
         throw new RestoreInvariantError(
           `SQLite database missing required table '${required}'`,
@@ -203,9 +213,14 @@ function readSqliteSnapshot(sqlitePath: string): {
       });
     }
 
+    tables.practice_days = [];
+    tables.piece_progress = [];
+    tables.practice_sessions = [];
+    tables.point_coaching_state = [];
+
     const validated = validateSnapshotData({
       format: "cadence-mssql-snapshot-v1",
-      schemaVersion: 3,
+      schemaVersion: 4,
       exportedAt: new Date().toISOString(),
       tables,
     });
@@ -302,10 +317,21 @@ export async function importSqliteToMssql(
       [],
       ownership.signal,
     );
-    if (!objCheck || objCheck.migObj == null) {
-      assertSignalOwned(ownership.signal);
-      await runMigrations(db, { signal: ownership.signal });
+    if (objCheck?.migObj != null) {
+      if (objCheck.restoreObj == null) {
+        throw new RestoreInvariantError("Target SQL Server database missing dbo.restore_state");
+      }
+      const state = await db.queryOne<{ pending_generation: string | null }>(
+        "SELECT pending_generation FROM dbo.restore_state WHERE id = 1;",
+        [],
+        ownership.signal,
+      );
+      if (!state || state.pending_generation !== null) {
+        throw new RestoreInvariantError("Target SQL Server database missing restore_state row or has active restore fence");
+      }
     }
+    assertSignalOwned(ownership.signal);
+    await runMigrations(db, { signal: ownership.signal });
 
     const importedCounts = {} as Record<AppTableName, number>;
 
@@ -316,9 +342,9 @@ export async function importSqliteToMssql(
           [],
           ownership.signal,
         );
-        if (typeof verRow?.maxVersion !== "number" || verRow.maxVersion < 3) {
+        if (typeof verRow?.maxVersion !== "number" || verRow.maxVersion < 4) {
           throw new RestoreInvariantError(
-            `Target SQL Server database schemaVersion must be >= 3 (got ${String(verRow?.maxVersion)})`,
+            `Target SQL Server database schemaVersion must be >= 4 (got ${String(verRow?.maxVersion)})`,
           );
         }
 

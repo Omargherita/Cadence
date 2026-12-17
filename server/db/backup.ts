@@ -170,6 +170,8 @@ interface RestoreStateRow {
   pending_started_at: string | null;
 }
 
+const V4_TABLES = ["practice_days", "piece_progress", "practice_sessions", "point_coaching_state"] as const;
+
 export const TABLE_COLUMNS: Record<AppTableName, readonly string[]> = {
   tasks: [
     "id",
@@ -255,6 +257,48 @@ export const TABLE_COLUMNS: Record<AppTableName, readonly string[]> = {
     "result_json",
     "created_at",
   ],
+  practice_days: [
+    "practice_date",
+    "piece_id",
+    "source",
+    "note",
+    "occurred_at",
+  ],
+  piece_progress: [
+    "piece_id",
+    "current_section",
+    "current_measure_start",
+    "current_measure_end",
+    "current_page",
+    "learned_sections_json",
+    "status_note",
+    "version",
+    "tips_cache_key",
+    "tips_json",
+    "tips_generated_at",
+    "updated_at",
+  ],
+  practice_sessions: [
+    "id",
+    "piece_id",
+    "selected_point_id",
+    "selected_point_version",
+    "suggestion_json",
+    "disposition",
+    "created_at",
+    "responded_at",
+  ],
+  point_coaching_state: [
+    "point_id",
+    "passage_json",
+    "snoozed_until",
+    "last_suggested_at",
+    "last_dismissed_at",
+    "last_completed_at",
+    "cache_key",
+    "cached_coaching_json",
+    "updated_at",
+  ],
 };
 
 const TABLE_ORDER_BY: Record<AppTableName, string> = {
@@ -270,6 +314,10 @@ const TABLE_ORDER_BY: Record<AppTableName, string> = {
   takes: "id",
   improvement_points: "id",
   teacher_requests: "id",
+  practice_days: "practice_date",
+  piece_progress: "piece_id",
+  practice_sessions: "id",
+  point_coaching_state: "point_id",
 };
 
 const PROTECTED_ROOTS = ["media", "db", "backups", "restore-archives"] as const;
@@ -947,7 +995,12 @@ export function validateSnapshotData(raw: unknown): {
   if (!obj.tables || typeof obj.tables !== "object") {
     throw new RestoreInvariantError("Snapshot missing tables object");
   }
-  const tablesObj = obj.tables as Record<string, unknown>;
+  const tablesObj: Record<string, unknown> = { ...obj.tables };
+  if (obj.schemaVersion === 3) {
+    for (const name of V4_TABLES) {
+      if (!(name in tablesObj)) tablesObj[name] = [];
+    }
+  }
   for (const table of APP_TABLES) {
     if (!Array.isArray(tablesObj[table])) {
       throw new RestoreInvariantError(`Snapshot missing array for table '${table}'`);
@@ -1115,6 +1168,39 @@ export function validateSnapshotData(raw: unknown): {
     }
   }
 
+  for (const table of ["practice_days", "piece_progress", "practice_sessions"] as const) {
+    for (const row of tables[table]) {
+      if (table === "practice_days" && row.piece_id === null) continue;
+      if (typeof row.piece_id !== "string" || !pieceIds.has(row.piece_id)) {
+        throw new RestoreInvariantError(`FK violation: ${table}.piece_id missing from pieces`);
+      }
+    }
+  }
+  for (const row of tables.practice_days) {
+    if (row.source !== "manual" && row.source !== "take" && row.source !== "coaching") {
+      throw new RestoreInvariantError("Invalid practice_days.source");
+    }
+  }
+  for (const row of tables.piece_progress) {
+    assertValidJsonString(row.learned_sections_json, "piece_progress.learned_sections_json");
+    if (row.tips_json !== null) assertValidJsonString(row.tips_json, "piece_progress.tips_json");
+  }
+  const dispositions = new Set(["pending", "dismissed", "snoozed", "completed", "empty"]);
+  for (const row of tables.practice_sessions) {
+    if (row.disposition !== null && (typeof row.disposition !== "string" || !dispositions.has(row.disposition))) {
+      throw new RestoreInvariantError("Invalid practice_sessions.disposition");
+    }
+    if (row.suggestion_json !== null) assertValidJsonString(row.suggestion_json, "practice_sessions.suggestion_json");
+  }
+  const pointIds = new Set(tables.improvement_points.map((row) => row.id));
+  for (const row of tables.point_coaching_state) {
+    if (typeof row.point_id !== "string" || !pointIds.has(row.point_id)) {
+      throw new RestoreInvariantError("FK violation: point_coaching_state.point_id missing from improvement_points");
+    }
+    if (row.passage_json !== null) assertValidJsonString(row.passage_json, "point_coaching_state.passage_json");
+    if (row.cached_coaching_json !== null) assertValidJsonString(row.cached_coaching_json, "point_coaching_state.cached_coaching_json");
+  }
+
   for (const row of tables.teacher_requests) {
     if (typeof row.piece_id !== "string" || !pieceIds.has(row.piece_id)) {
       throw new RestoreInvariantError(
@@ -1126,7 +1212,7 @@ export function validateSnapshotData(raw: unknown): {
   }
 
   return {
-    snapshot: obj as unknown as DatabaseSnapshot,
+    snapshot: { ...obj, tables } as DatabaseSnapshot,
     readyRelativePaths: [...readySet].sort(),
   };
 }
@@ -1372,6 +1458,10 @@ async function exportSnapshotInTx(tx: DbExecutor): Promise<{
 
   const tables = {} as Record<AppTableName, Array<Record<string, unknown>>>;
   for (const table of APP_TABLES) {
+    if (schemaVersion === 3 && V4_TABLES.some((name) => name === table)) {
+      tables[table] = [];
+      continue;
+    }
     const cols = TABLE_COLUMNS[table].join(", ");
     const orderBy = TABLE_ORDER_BY[table];
     tables[table] = await tx.query<Record<string, unknown>>(
@@ -1776,10 +1866,9 @@ export async function restoreCoordinate(opts: {
           `Database restore fence active (pending_generation=${stateRow.pending_generation})`,
         );
       }
-    } else {
-      assertSignalOwned(ownership.signal);
-      await runMigrations(db, { signal: ownership.signal });
     }
+    assertSignalOwned(ownership.signal);
+    await runMigrations(db, { signal: ownership.signal });
 
     // Step 4: Stage media, create archive, conditionally export pre-restore snapshot.
     assertSignalOwned(ownership.signal);
@@ -1874,9 +1963,9 @@ export async function restoreCoordinate(opts: {
         const verRow = await tx.queryOne<{ maxVersion: number | null }>(
           "SELECT MAX(version) AS maxVersion FROM dbo.schema_migrations;",
         );
-        if (typeof verRow?.maxVersion !== "number" || verRow.maxVersion < 3) {
+        if (typeof verRow?.maxVersion !== "number" || verRow.maxVersion < 4) {
           throw new RestoreInvariantError(
-            `Target database schemaVersion must be >= 3 (got ${String(verRow?.maxVersion)})`,
+            `Target database schemaVersion must be >= 4 (got ${String(verRow?.maxVersion)})`,
           );
         }
 

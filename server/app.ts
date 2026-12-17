@@ -1,3 +1,4 @@
+import { ProgressService } from "./features/piano/progress.js";
 import { StreakService } from "./features/piano/streak.js";
 import { isIP } from "node:net";
 import { classifyHttpError, HttpError } from "./errors.js";
@@ -10,7 +11,7 @@ import { readFile } from "node:fs/promises";
 import { join, extname } from "node:path";
 import { z } from "zod";
 import { DateTime } from "luxon";
-import { passageSchema, categories } from "../shared/types.js";
+import { passageSchema, categories, pieceProgressInputSchema, type PieceProgressSummary } from "../shared/types.js";
 import { config, loadDesktopRuntimeEnv, type Config } from "./config.js";
 import {
   acquireDbRuntimeLock,
@@ -344,6 +345,7 @@ export async function buildApp(options: BuildOptions = {}) {
       streak = new StreakService(db, cfg.tz, ownershipSignal),
       takes = new TakeService(db, media, ownershipSignal, streak),
       teacher = new TeacherService(db, media, previews, providers, ownershipSignal);
+    const progress = new ProgressService(db, media, previews, teacher, ownershipSignal);
     await teacher.init();
     const takeWorker = new TakeWorker(db, cfg, media, previews, takes, teacher, ownershipSignal);
     await takeWorker.recover();
@@ -432,9 +434,39 @@ export async function buildApp(options: BuildOptions = {}) {
       }).parse(req.body);
       return reply.code(201).send(await streak.logPractice({ ...input, source: "manual" }));
     });
-    app.get("/api/v2/pieces", async () =>
-      db.query("SELECT * FROM dbo.pieces ORDER BY created_at;", [], ownershipSignal),
+    app.get("/api/v2/pieces", async () => {
+      const rows = await db.query<{ summary: string | null }>(
+        `SELECT p.*, (SELECT g.piece_id AS pieceId, g.current_section AS currentSection,
+           g.current_measure_start AS currentMeasureStart, g.current_measure_end AS currentMeasureEnd,
+           g.current_page AS currentPage, g.version, g.updated_at AS updatedAt,
+           (SELECT COUNT(*) FROM OPENJSON(g.learned_sections_json)) AS learnedCount
+           WHERE g.piece_id IS NOT NULL FOR JSON PATH, INCLUDE_NULL_VALUES, WITHOUT_ARRAY_WRAPPER) AS summary
+         FROM dbo.pieces p LEFT JOIN dbo.piece_progress g ON g.piece_id = p.id ORDER BY p.created_at;`,
+        [], ownershipSignal,
+      );
+      return rows.map(({ summary, ...piece }) => ({
+        ...piece, progress_summary: summary ? JSON.parse(summary) as PieceProgressSummary : null,
+      }));
+    });
+    async function progressPiece(params: unknown) {
+      const piece = await piano.get(idParam.parse(params).id);
+      if (!piece) throw new HttpError(404, "Piece not found");
+      return piece;
+    }
+    app.get("/api/v2/pieces/:id/progress", async (req) =>
+      progress.get(await progressPiece(req.params)),
     );
+    app.put("/api/v2/pieces/:id/progress", async (req) => {
+      const piece = await progressPiece(req.params);
+      const input = pieceProgressInputSchema.parse(req.body);
+      assertOwned();
+      return progress.upsert(piece, input);
+    });
+    app.post("/api/v2/pieces/:id/progress/tips", async (req) => {
+      const piece = await progressPiece(req.params);
+      assertOwned();
+      return progress.generateTips(piece, true);
+    });
     app.get(
       "/api/v2/pieces/:id",
       async (req, reply) =>
@@ -737,6 +769,7 @@ export async function buildApp(options: BuildOptions = {}) {
       piano,
       takes,
       streak,
+      progress,
       teacher,
       takeWorker,
     };

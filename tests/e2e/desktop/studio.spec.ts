@@ -118,6 +118,89 @@ test.describe("Piano Studio desktop workflow", () => {
     await expect(restartedPage.getByText(/Full piece · succeeded/)).toBeVisible();
     await expect(restartedPage.getByRole("heading", { name: "Master Teacher consultation" }).first()).toBeVisible();
   });
+  test("practice streak, learned MusicXML spot, tips and snoozed coaching survive restart", async ({ desktop, page }) => {
+    await desktop.seedPiece("Morning study", fixtures.musicxml());
+
+    async function checkStreak(current: typeof page) {
+      const banner = current.locator(".streak-banner");
+      await expect(banner.getByRole("heading")).toHaveText("1-day practice streak");
+      await expect(banner).toContainText("Longest streak · 1 day");
+      await expect(banner).toContainText("2 days left");
+      await expect(banner.getByRole("status")).toHaveText("Practiced today");
+    }
+
+    async function checkProgress(current: typeof page) {
+      const progress = current.locator(".progress-card");
+      await expect(progress.locator("h2")).toHaveText("Section A · m.1");
+      await expect(progress.locator(".learned-list span")).toHaveText("Section A · m.1");
+      await expect(progress.locator(".spot-tips-grid strong")).toHaveText([
+        "Fingering", "Timing", "Pedal", "Hand coordination",
+      ]);
+      await expect(progress.locator(".spot-tips-grid p")).toHaveText([
+        "Plan finger changes in measure 1.", "Count measure 1 aloud.",
+        "Try measure 1 without pedal.", "Rehearse each hand separately.",
+      ]);
+    }
+
+    await page.getByRole("button", { name: "Piano Studio", exact: true }).click();
+    await expect(page.locator(".streak-banner h2")).toHaveText("0-day practice streak");
+    await page.getByRole("button", { name: "Log practice today" }).click();
+    await checkStreak(page);
+
+    const piece = page.getByRole("button", { name: /Morning study/ });
+    await piece.click();
+    await expect(page.locator(".score-surface svg").first()).toBeVisible();
+    const panels = page.locator(".progress-card, .score-panel, .points-panel");
+    await expect(panels).toHaveCount(3);
+    await expect(panels.first()).toHaveClass(/progress-card/);
+    await page.getByRole("button", { name: "Set progress" }).click();
+    await page.getByLabel("Current section").fill("Section A");
+    await page.getByLabel("First measure").fill("1");
+    await page.getByLabel("Last measure").fill("1");
+    await page.getByRole("button", { name: "Save progress" }).click();
+    await page.getByRole("button", { name: "Mark learned" }).click();
+    await expect(page.locator(".learned-list")).toContainText("Section A");
+    await page.getByRole("button", { name: "Refresh tips" }).click();
+    await checkProgress(page);
+
+    const points = ["Keep the pulse even", "Synchronize both hands"];
+    for (const point of points) {
+      await page.getByRole("button", { name: "Add point" }).click();
+      await page.getByLabel("Practice point").fill(point);
+      await page.getByRole("button", { name: "Save point" }).click();
+      await expect(page.locator(".points-panel").getByText(point)).toBeVisible();
+    }
+    await expect(page.locator(".point.open")).toHaveCount(2);
+
+    const back = page.getByRole("button", { name: "Back to repertoire" });
+    await back.click();
+    await piece.click();
+    const card = page.locator(".coach-card");
+    await expect(card).toHaveCount(1);
+    await expect(card.locator("p")).toHaveText("Slow repetitions help you hear uneven attacks.");
+    await expect(card.locator("h3")).toHaveText("Pulse check · 3 min");
+    await expect(card.locator("li")).toHaveText(["Tap a steady beat.", "Play three times without losing the beat."]);
+    const dismissed = page.waitForResponse("**/practice-sessions/*/respond");
+    await card.getByRole("button", { name: "Dismiss" }).click();
+    expect((await dismissed).ok()).toBeTruthy();
+    await expect(card).toHaveCount(0);
+
+    await back.click();
+    await piece.click();
+    await expect(card).toHaveCount(1);
+    const snoozed = await card.locator("blockquote").innerText();
+    const quotes = points.map((point) => `“${point}”`);
+    expect(quotes).toContain(snoozed);
+    await card.getByRole("button", { name: "Snooze" }).click();
+    await expect(card).toHaveCount(0);
+
+    const restarted = await desktop.restart({ providers: "deterministic" });
+    await restarted.getByRole("button", { name: "Piano Studio", exact: true }).click();
+    await checkStreak(restarted);
+    await restarted.getByRole("button", { name: /Morning study/ }).click();
+    await checkProgress(restarted);
+    await expect(restarted.locator(".coach-card blockquote")).toHaveText(quotes.filter((quote) => quote !== snoozed));
+  });
 });
 
 test.describe("Piano Studio repertoire & MXL desktop workflow", () => {

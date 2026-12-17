@@ -68,8 +68,8 @@ export interface DesktopLaunchOptions {
 export interface DesktopHarnessOptions extends DesktopLaunchOptions {
   /** Seed media, config files, or .restore-in-progress before the first launch. */
   prepare?: (paths: Readonly<DesktopPaths>) => Promise<void>;
-  /** Custom deterministic teacher/report responses, serialized into the temporary shims. */
-  providerResponses?: { teacher?: unknown; report?: unknown };
+  /** Custom deterministic provider responses, serialized into the temporary shims. */
+  providerResponses?: { teacher?: unknown; report?: unknown; spotTips?: unknown; coaching?: unknown };
   autoLaunch?: boolean;
 }
 
@@ -83,6 +83,21 @@ async function installProviderShims(paths: DesktopPaths, responses: DesktopHarne
   };
   const report = responses?.report ?? {
     summary: "A consistent week.", completed: ["Practice"], concerns: [], nextWeek: ["Continue"],
+  };
+  const spotTips = responses?.spotTips ?? {
+    fingering: "Plan finger changes in measure 1.",
+    timing: "Count measure 1 aloud.",
+    pedal: "Try measure 1 without pedal.",
+    handCoordination: "Rehearse each hand separately.",
+  };
+  const coaching = responses?.coaching ?? {
+    relevanceReason: "Open practice goal",
+    explanation: "Slow repetitions help you hear uneven attacks.",
+    exercise: {
+      title: "Pulse check",
+      durationMinutes: 3,
+      steps: ["Tap a steady beat.", "Play three times without losing the beat."],
+    },
   };
   for (const command of ["codex", "opencode", "agy"]) {
     // Use the host Node executable directly: PATH is deliberately changed and Electron
@@ -99,7 +114,10 @@ if (args.includes('--help')) {
   console.log('cadence/deterministic');
 } else {
   const prompt = args.includes('--file') ? fs.readFileSync(args[args.indexOf('--file') + 1], 'utf8') : fs.readFileSync(0, 'utf8');
-  const result = prompt.includes('Write a grounded weekly task report.') ? ${JSON.stringify(report)} : ${JSON.stringify(teacher)};
+  const result = prompt.includes('Write a grounded weekly task report.') ? ${JSON.stringify(report)}
+    : prompt.includes('Generate spot-specific practical piano tips.') ? ${JSON.stringify(spotTips)}
+    : prompt.includes('Coach this single saved improvement point.') ? ${JSON.stringify(coaching)}
+    : ${JSON.stringify(teacher)};
   if (${JSON.stringify(command)} === 'codex') fs.writeFileSync(args[args.indexOf('-o') + 1], JSON.stringify(result));
   else if (${JSON.stringify(command)} === 'opencode') console.log(JSON.stringify({type:'text',part:{type:'text',text:JSON.stringify(result)}}));
   else console.log(JSON.stringify({structured_output:result}));

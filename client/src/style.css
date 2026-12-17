@@ -768,3 +768,136 @@ dialog::backdrop {
     transition: none !important;
   }
 }
+
+.streak-banner,
+.progress-card,
+.coach-card {
+  margin-bottom: 1.5rem;
+  padding: 1.3rem 1.5rem;
+  border: 1px solid #cbd5df;
+  border-radius: 8px;
+  background: #faf9f6;
+  overflow-wrap: anywhere;
+}
+.streak-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  flex-wrap: wrap;
+}
+.streak-banner h2,
+.coach-card h2,
+.spot-tips-grid p {
+  margin: 0;
+}
+.streak-banner small {
+  display: block;
+  margin-top: 0.25rem;
+}
+.streak-pill,
+.learned-list span {
+  display: inline-block;
+  padding: 0.2rem 0.7rem;
+  border-radius: 1rem;
+  font-size: 0.85rem;
+  background: #e3ebf2;
+  color: #243c57;
+}
+.streak-pill {
+  border: 1px solid transparent;
+  margin-bottom: 0.5rem;
+}
+.streak-banner.at_risk,
+.streak-pill.at_risk {
+  background: #fff6e8;
+  color: #8f5b1e;
+  border-color: #d9b98d;
+}
+p.practiced[role="status"],
+.practiced,
+.learned-list,
+.completion {
+  color: #286553;
+}
+.learned-list {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+.learned-list span {
+  background: #dbece5;
+  color: inherit;
+}
+.completion {
+  margin-top: 0.8rem;
+  max-width: 36rem;
+}
+.completion progress {
+  width: 100%;
+  accent-color: #286553;
+}
+.spot-note {
+  white-space: pre-wrap;
+}
+.tips-heading {
+  border-top: 1px solid #cbd5df;
+  margin-top: 1rem;
+  padding-top: 0.9rem;
+}
+.spot-tips-grid,
+.coach-content {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem 2rem;
+}
+.spot-tips-grid p {
+  font-size: 0.94rem;
+  color: #52677b;
+}
+.coach-card {
+  background: white;
+  border-left: 4px solid #607f9c;
+}
+.coach-content {
+  margin: 1rem 0;
+}
+.coach-card blockquote {
+  font:
+    1.25rem/1.45 Georgia,
+    serif;
+  margin: 0 0 0.6rem;
+  color: #243c57;
+}
+.coach-card ol {
+  padding-left: 1.4rem;
+  margin: 0;
+}
+.progress-editor .inline label {
+  flex: 1 1 7rem;
+  min-width: 0;
+}
+.progress-editor fieldset {
+  min-width: 0;
+}
+.piece,
+.page-heading {
+  overflow-wrap: anywhere;
+}
+@media (max-width: 800px) {
+  .spot-tips-grid,
+  .coach-content {
+    grid-template-columns: 1fr;
+  }
+  .streak-banner,
+  .progress-card,
+  .coach-card {
+    padding: 1rem;
+  }
+  .streak-banner,
+  .progress-card .section-heading {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+}

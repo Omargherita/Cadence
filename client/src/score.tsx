@@ -1,18 +1,29 @@
 import { useEffect, useRef, useState } from "react";
 import { api, write, type Piece } from "./api";
 import { ErrorMessage } from "./ui";
-export function ScoreViewer({ piece }: { piece: Piece }) {
+type ScoreProps = { piece: Piece; targetPage?: number | null; jump?: number };
+export function ScoreViewer(props: ScoreProps) {
   // A new piece gets fresh state before any render or effect can use the old page.
-  return <PieceScoreViewer key={piece.id} piece={piece} />;
+  return <PieceScoreViewer key={props.piece.id} {...props} />;
 }
 
-function PieceScoreViewer({ piece }: { piece: Piece }) {
+function PieceScoreViewer({ piece, targetPage, jump = 0 }: ScoreProps) {
   const host = useRef<HTMLDivElement>(null),
     canvas = useRef<HTMLCanvasElement>(null),
-    [page, setPage] = useState(1),
+    [page, setPage] = useState(targetPage ?? 1),
     [error, setError] = useState(""),
     [busy, setBusy] = useState(false),
     [pages, setPages] = useState<number[]>([]);
+  const panel = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (piece.file_type === "pdf" && targetPage) setPage(targetPage);
+  }, [piece.file_type, targetPage, jump]);
+  useEffect(() => {
+    if (jump) {
+      panel.current?.scrollIntoView({ block: "start" });
+      panel.current?.querySelector(".score-surface")?.scrollTo(0, 0);
+    }
+  }, [jump]);
   const safePage = Math.min(Math.max(1, page), Math.max(1, piece.page_count));
   const renderKey = JSON.stringify([
     piece.sheet_asset_id,
@@ -86,7 +97,10 @@ function PieceScoreViewer({ piece }: { piece: Piece }) {
             ? await MXLHelper.MXLtoXMLstring(new Blob([data]))
             : new TextDecoder().decode(data);
         if (!active()) return;
-        const document = new DOMParser().parseFromString(text, "application/xml");
+        const document = new DOMParser().parseFromString(
+          text,
+          "application/xml",
+        );
         if (document.querySelector("parsererror"))
           throw new Error("Invalid MusicXML");
         if (!active()) return;
@@ -105,8 +119,7 @@ function PieceScoreViewer({ piece }: { piece: Piece }) {
           disableStream: true,
         });
         let renderTask:
-          | ReturnType<import("pdfjs-dist").PDFPageProxy["render"]>
-          | undefined;
+          ReturnType<import("pdfjs-dist").PDFPageProxy["render"]> | undefined;
         destroy = () => {
           renderTask?.cancel();
           void loading.destroy().catch(() => {});
@@ -152,7 +165,7 @@ function PieceScoreViewer({ piece }: { piece: Piece }) {
     }
   }
   return (
-    <section className="score-panel">
+    <section ref={panel} className="score-panel">
       <div className="section-heading">
         <h2>Sheet music</h2>
         {piece.file_type === "pdf" && (

@@ -1,3 +1,4 @@
+import { StreakService } from "../piano/streak.js";
 import { assertSignalOwned } from "../../runtime-lock.js";
 import { randomUUID } from "node:crypto";
 import {
@@ -101,6 +102,7 @@ export class TakeService {
     private database: Db,
     private media: MediaStore,
     private signal?: AbortSignal,
+    private streak = new StreakService(database, process.env.CADENCE_TZ ?? "Asia/Amman", signal),
   ) {}
   private get db() {
     assertSignalOwned(this.signal);
@@ -135,6 +137,7 @@ export class TakeService {
         );
         if (!piece) throw new Error("Piece not found");
         const id = randomUUID();
+        const occurredAt = now();
         await tx.execute(
           `INSERT INTO dbo.takes (id, piece_id, take_number, file_type, asset_id, passage_key, passage_json, analysis_status, created_at)
            VALUES (@p0, @p1, @p2, @p3, @p4, @p5, @p6, N'queued', @p7);`,
@@ -146,9 +149,10 @@ export class TakeService {
             assetId,
             passageKey(passage),
             JSON.stringify(passage),
-            now(),
+            occurredAt,
           ],
         );
+        await this.streak.recordPracticeDay({ pieceId, source: "take", occurredAt }, tx);
         return (await this.getTx(tx, id))!;
       },
     );

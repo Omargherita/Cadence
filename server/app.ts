@@ -1,3 +1,4 @@
+import { StreakService } from "./features/piano/streak.js";
 import { isIP } from "node:net";
 import { classifyHttpError, HttpError } from "./errors.js";
 import { randomUUID, timingSafeEqual } from "node:crypto";
@@ -340,7 +341,8 @@ export async function buildApp(options: BuildOptions = {}) {
       await Promise.all(providers.map((p) => p.probe(ownershipSignal)));
     const reports = new ReportService(db, providers, cfg.tz, ownershipSignal, options.onReportReady),
       piano = new PianoService(db, media, previews, ownershipSignal),
-      takes = new TakeService(db, media, ownershipSignal),
+      streak = new StreakService(db, cfg.tz, ownershipSignal),
+      takes = new TakeService(db, media, ownershipSignal, streak),
       teacher = new TeacherService(db, media, previews, providers, ownershipSignal);
     await teacher.init();
     const takeWorker = new TakeWorker(db, cfg, media, previews, takes, teacher, ownershipSignal);
@@ -420,6 +422,15 @@ export async function buildApp(options: BuildOptions = {}) {
       const { id } = idParam.parse(req.params);
       assertOwned();
       return { updated: await reports.read(id) };
+    });
+    app.get("/api/v2/studio/streak", async () => streak.getSummary());
+    app.post("/api/v2/studio/practice-log", async (req, reply) => {
+      assertOwned();
+      const input = z.object({
+        pieceId: z.string().uuid().nullish(),
+        note: z.string().trim().max(500).nullish(),
+      }).parse(req.body);
+      return reply.code(201).send(await streak.logPractice({ ...input, source: "manual" }));
     });
     app.get("/api/v2/pieces", async () =>
       db.query("SELECT * FROM dbo.pieces ORDER BY created_at;", [], ownershipSignal),
@@ -725,6 +736,7 @@ export async function buildApp(options: BuildOptions = {}) {
       reports,
       piano,
       takes,
+      streak,
       teacher,
       takeWorker,
     };

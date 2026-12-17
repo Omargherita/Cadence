@@ -9,6 +9,7 @@ import sharp from "sharp";
 import { acquireDbRuntimeLock, now, openDb, type Db } from "../server/db/index.js";
 import { acquireCoordinatorOwnership, restoreCoordinate, validateSnapshotData } from "../server/db/backup.js";
 import { acquireRuntimeLock, RuntimeLockError } from "../server/runtime-lock.js";
+import { APP_TABLES } from "../server/db/schema.js";
 import { buildApp } from "../server/app.js";
 import { config } from "../server/config.js";
 import { provisionTestDatabase } from "./db-provision.js";
@@ -99,7 +100,7 @@ async function verifySnapshot(path: string) {
   const raw = JSON.parse(await readFile(path, "utf8")) as unknown;
   const { snapshot } = validateSnapshotData(raw);
   expect(snapshot.format).toBe("cadence-mssql-snapshot-v1");
-  expect(snapshot.schemaVersion).toBeGreaterThanOrEqual(3);
+  expect(snapshot.schemaVersion).toBeGreaterThanOrEqual(4);
   return snapshot;
 }
 async function holdBackupFlock(lockDir: string) {
@@ -957,4 +958,21 @@ it.each(["file", "dangling-symlink"])("refuses restore with an existing %s recov
   expect(await entries(join(dir, "restore-archives"))).toEqual([]);
   expect((await readdir(dir)).filter((name) => name.startsWith(".restore-staging-"))).toEqual([]);
   expect((await lstat(marker)).isSymbolicLink()).toBe(kind === "dangling-symlink");
+});
+
+it("normalizes missing v3 tables and validates supplied continuity rows", () => {
+  const tables = Object.fromEntries(APP_TABLES.slice(0, 12).map((name) => [name, []]));
+  const legacy = { format: "cadence-mssql-snapshot-v1", schemaVersion: 3, tables };
+  const normalized = validateSnapshotData(legacy).snapshot.tables;
+  for (const table of APP_TABLES.slice(12)) expect(normalized[table]).toEqual([]);
+  expect(() => validateSnapshotData({ ...legacy, schemaVersion: 4 })).toThrow(/practice_days/);
+
+  const invalid = (table: string, row: Record<string, unknown>) =>
+    () => validateSnapshotData({ ...legacy, tables: { ...tables, pieces: [{ id: "p" }], [table]: [row] } });
+  expect(invalid("practice_days", { piece_id: null, source: "invalid" })).toThrow(/source/);
+  expect(invalid("practice_days", { piece_id: "missing", source: "take" })).toThrow(/piece_id/);
+  expect(invalid("piece_progress", { piece_id: "p", learned_sections_json: "bad" })).toThrow(/learned_sections_json/);
+  expect(invalid("practice_sessions", { piece_id: "p", disposition: "bad" })).toThrow(/disposition/);
+  expect(invalid("practice_sessions", { piece_id: "p", disposition: null, suggestion_json: "bad" })).toThrow(/suggestion_json/);
+  expect(invalid("point_coaching_state", { point_id: "missing" })).toThrow(/point_id/);
 });

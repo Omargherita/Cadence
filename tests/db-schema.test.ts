@@ -98,12 +98,16 @@ describe("SQL Server schema metadata & provisioning guards", () => {
       "takes",
       "improvement_points",
       "teacher_requests",
+      "practice_days",
+      "piece_progress",
+      "practice_sessions",
+      "point_coaching_state",
     ]);
     expect(APP_TABLES).not.toContain("schema_migrations");
     expect(APP_TABLES).not.toContain("restore_state");
     expect(TAKE_COLUMNS).toContain("passage_key");
     expect(TAKE_COLUMNS).not.toContain("passage_key_hash");
-    expect(migrations.map((m) => m.version)).toEqual([1, 2, 3]);
+    expect(migrations.map((m) => m.version)).toEqual([1, 2, 3, 4]);
   });
 
   it("enforces strict test database name allowlist", () => {
@@ -361,14 +365,14 @@ describe("SQL Server client, migrations, transactions & runtime lock (live)", ()
     const applied = await db.query<{ version: number }>(
       "SELECT version FROM dbo.schema_migrations ORDER BY version;",
     );
-    expect(applied.map((r) => r.version)).toEqual([1, 2, 3]);
+    expect(applied.map((r) => r.version)).toEqual([1, 2, 3, 4]);
 
     // Idempotent re-run
     await runMigrations(db);
     const appliedAfter = await db.query<{ version: number }>(
       "SELECT version FROM dbo.schema_migrations ORDER BY version;",
     );
-    expect(appliedAfter.map((r) => r.version)).toEqual([1, 2, 3]);
+    expect(appliedAfter.map((r) => r.version)).toEqual([1, 2, 3, 4]);
 
     // Verify all tables + dbo.restore_state singleton seed
     const tables = await db.query<{ name: string }>(
@@ -399,7 +403,49 @@ describe("SQL Server client, migrations, transactions & runtime lock (live)", ()
     ).rejects.toThrow();
   }, 30000);
 
-  it("upgrades v1 -> v2 -> v3 preserving board_status backfill and schema constraints", async () => {
+  it("upgrades a populated v3 database and enforces continuity constraints and cascades", async () => {
+    const prov = await withTestDb();
+    const db = await openMssqlDb(prov.dbConfig, { skipMigrations: true });
+    cleanups.push(() => db.close());
+    await db.execute("CREATE TABLE dbo.schema_migrations (version INT PRIMARY KEY, applied_at NVARCHAR(64) NOT NULL);");
+    for (const migration of migrations.filter((m) => m.version <= 3)) {
+      for (const batch of migration.batches) await db.execute(batch);
+      await db.execute("INSERT INTO dbo.schema_migrations VALUES (@p0, @p1);", [migration.version, now()]);
+    }
+    await db.execute(`
+      INSERT INTO dbo.pieces (id, title, file_type, created_at) VALUES ('p', 'Piece', 'none', 'now');
+      INSERT INTO dbo.improvement_points (id, piece_id, category, facet, text, status, created_at, updated_at)
+        VALUES ('i', 'p', 'Phrasing', 'timing', 'Even', 'open', 'now', 'now');
+    `);
+    await runMigrations(db);
+    await db.execute(`
+      INSERT INTO dbo.practice_days VALUES ('2026-01-01', 'p', 'manual', NULL, 'now');
+      INSERT INTO dbo.piece_progress (piece_id, updated_at) VALUES ('p', 'now');
+      INSERT INTO dbo.practice_sessions (id, piece_id, selected_point_id, created_at) VALUES ('s', 'p', 'i', 'now');
+      INSERT INTO dbo.point_coaching_state (point_id, updated_at) VALUES ('i', 'now');
+    `);
+    for (const update of [
+      "practice_days SET source = 'other'",
+      "piece_progress SET current_measure_start = 1",
+      "piece_progress SET current_measure_start = 3, current_measure_end = 2",
+      "piece_progress SET current_page = 0",
+      "piece_progress SET learned_sections_json = 'bad'",
+      "piece_progress SET tips_json = 'bad'",
+      "practice_sessions SET suggestion_json = 'bad'",
+      "practice_sessions SET disposition = 'other'",
+      "point_coaching_state SET passage_json = 'bad'",
+      "point_coaching_state SET cached_coaching_json = 'bad'",
+    ]) {
+      await expect(db.execute(`UPDATE dbo.${update};`)).rejects.toThrow(/CHECK/i);
+    }
+    await db.execute("DELETE FROM dbo.pieces WHERE id = 'p';");
+    for (const table of ["piece_progress", "practice_sessions", "improvement_points", "point_coaching_state"]) {
+      expect(await db.query(`SELECT * FROM dbo.${table};`)).toEqual([]);
+    }
+    expect(await db.query("SELECT piece_id FROM dbo.practice_days;")).toEqual([{ piece_id: null }]);
+  }, 30000);
+
+  it("upgrades v1 -> v2 -> v3 -> v4 preserving board_status backfill and schema constraints", async () => {
     const prov = await withTestDb();
     const db = await openMssqlDb(prov.dbConfig, { skipMigrations: true });
     cleanups.push(() => db.close());
@@ -426,7 +472,7 @@ describe("SQL Server client, migrations, transactions & runtime lock (live)", ()
       ["t2", "Open task", ts, ts],
     );
 
-    // Now run remaining migrations (v2 & v3)
+    // Now run remaining migrations (v2 through v4)
     await runMigrations(db);
 
     const tasks = await db.query<{ id: string; board_status: string }>(

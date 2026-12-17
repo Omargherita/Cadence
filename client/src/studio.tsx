@@ -1,5 +1,9 @@
 import { useEffect, useState, type FormEvent } from "react";
 import {
+  studioApi,
+  type PieceProgress,
+  type PieceProgressResponse,
+  type PracticeSession,
   api,
   write,
   parse,
@@ -12,6 +16,14 @@ import { Modal, ErrorMessage, categories } from "./ui";
 import { ScoreViewer } from "./score";
 import { TakePlayer } from "./player";
 import { openCitation, safeCitationUrl } from "./runtime";
+import {
+  useStreak,
+  StreakBanner,
+  StreakPill,
+  type StreakState,
+} from "./streak";
+import { PieceProgressCard, spotName } from "./progress";
+import { ProactiveCoachingCard } from "./coaching";
 function AddPiece({
   close,
   added,
@@ -77,27 +89,46 @@ function AddPiece({
     </Modal>
   );
 }
-function PassageFields() {
+function PassageFields({ progress }: { progress?: PieceProgress }) {
   return (
     <fieldset>
       <legend>Passage (optional)</legend>
       <label>
         Passage label
-        <input name="passageLabel" placeholder="Full piece" maxLength={200} />
+        <input
+          name="passageLabel"
+          defaultValue={progress?.currentSection ?? ""}
+          placeholder="Full piece"
+          maxLength={200}
+        />
       </label>
       <div className="inline">
         <label>
           First measure
-          <input name="measureStart" type="number" min="1" />
+          <input
+            name="measureStart"
+            defaultValue={progress?.currentMeasureStart ?? ""}
+            type="number"
+            min="1"
+          />
         </label>
         <label>
           Last measure
-          <input name="measureEnd" type="number" min="1" />
+          <input
+            name="measureEnd"
+            defaultValue={progress?.currentMeasureEnd ?? ""}
+            type="number"
+            min="1"
+          />
         </label>
       </div>
       <label>
         Score pages
-        <input name="scorePages" placeholder="e.g. 2-4, 7" />
+        <input
+          name="scorePages"
+          defaultValue={progress?.currentPage ?? ""}
+          placeholder="e.g. 2-4, 7"
+        />
       </label>
     </fieldset>
   );
@@ -114,10 +145,12 @@ function passage(data: FormData) {
 }
 function UploadTake({
   piece,
+  progress,
   close,
   done,
 }: {
   piece: Piece;
+  progress?: PieceProgress;
   close: () => void;
   done: () => void;
 }) {
@@ -150,7 +183,7 @@ function UploadTake({
           MIDI Type 0/1 or MP3. Type 2 MIDI must be exported as Type 0 or Type 1
           first.
         </p>
-        <PassageFields />
+        <PassageFields progress={progress} />
         <ErrorMessage message={error} />
         <button className="primary" disabled={busy}>
           {busy ? "Uploading…" : "Upload take"}
@@ -161,10 +194,12 @@ function UploadTake({
 }
 function Consult({
   piece,
+  progress,
   close,
   done,
 }: {
   piece: Piece;
+  progress?: PieceProgress;
   close: () => void;
   done: () => void;
 }) {
@@ -192,7 +227,7 @@ function Consult({
   return (
     <Modal title="Consult Master Teacher" close={close} wide>
       <form className="stack" onSubmit={submit}>
-        <PassageFields />
+        <PassageFields progress={progress} />
         <button className="primary" disabled={busy}>
           {busy ? "Consulting…" : "Consult Master Teacher"}
         </button>
@@ -231,7 +266,11 @@ function TeacherResult({ result }: { result: Teacher }) {
                   target="_blank"
                   rel="noopener noreferrer"
                   onClick={(event) => {
-                    void openCitation(event, r.sourceUrl, window.cadenceDesktop);
+                    void openCitation(
+                      event,
+                      r.sourceUrl,
+                      window.cadenceDesktop,
+                    );
                   }}
                 >
                   {r.title}
@@ -325,7 +364,15 @@ function PointEditor({
     </Modal>
   );
 }
-function Workspace({ id, back }: { id: string; back: () => void }) {
+type OpenPiece = { id: string; session: Promise<PracticeSession | null> };
+function Workspace({
+  id,
+  session,
+  streak,
+  back,
+}: OpenPiece & { streak: StreakState; back: () => void }) {
+  const [progress, setProgress] = useState<PieceProgressResponse>(),
+    [jump, setJump] = useState(0);
   const [piece, setPiece] = useState<Piece | null>(null),
     [points, setPoints] = useState<Point[]>([]),
     [takes, setTakes] = useState<Take[]>([]),
@@ -377,6 +424,7 @@ function Workspace({ id, back }: { id: string; back: () => void }) {
       <div className="page-heading">
         <div>
           <h1>{piece.title}</h1>
+          <StreakPill {...streak} />
           <p>
             {piece.composer || "Composer not specified"}
             {piece.genre ? ` · ${piece.genre}` : ""}
@@ -391,9 +439,22 @@ function Workspace({ id, back }: { id: string; back: () => void }) {
           </button>
         </div>
       </div>
+      <PieceProgressCard
+        piece={piece}
+        data={progress}
+        change={setProgress}
+        streak={streak}
+        practice={() => setModal("take")}
+        jump={() => setJump((n) => n + 1)}
+      />
+      <ProactiveCoachingCard request={session} update={streak.update} />
       <ErrorMessage message={error} />
       <div className="workspace">
-        <ScoreViewer piece={piece} />
+        <ScoreViewer
+          piece={piece}
+          targetPage={progress?.progress.currentPage}
+          jump={jump}
+        />
         <section className="points-panel">
           <div className="section-heading">
             <h2>Improvement Points</h2>
@@ -573,10 +634,19 @@ function Workspace({ id, back }: { id: string; back: () => void }) {
           ))}
       </section>
       {modal === "take" && (
-        <UploadTake piece={piece} close={() => setModal("")} done={done} />
+        <UploadTake
+          piece={piece}
+          progress={progress?.progress}
+          close={() => setModal("")}
+          done={() => {
+            done();
+            void streak.refresh();
+          }}
+        />
       )}{" "}
       {modal === "teacher" && (
         <Consult
+          progress={progress?.progress}
           piece={piece}
           close={() => setModal("")}
           done={() => {
@@ -596,9 +666,15 @@ function Workspace({ id, back }: { id: string; back: () => void }) {
   );
 }
 export function Studio() {
+  const streak = useStreak();
+  // Only a deliberate open reserves a suggestion, even under StrictMode.
+  function openPiece(id: string) {
+    const session = studioApi.start(id, crypto.randomUUID()).catch(() => null);
+    setSelected({ id, session });
+  }
   const [pieces, setPieces] = useState<Piece[]>([]),
     [group, setGroup] = useState<"composer" | "genre">("composer"),
-    [selected, setSelected] = useState<string | null>(null),
+    [selected, setSelected] = useState<OpenPiece | null>(null),
     [add, setAdd] = useState(false),
     [error, setError] = useState("");
   const load = () =>
@@ -611,7 +687,9 @@ export function Studio() {
   if (selected)
     return (
       <Workspace
-        id={selected}
+        key={selected.id}
+        {...selected}
+        streak={streak}
         back={() => {
           setSelected(null);
           void load();
@@ -636,6 +714,7 @@ export function Studio() {
           Add Piece
         </button>
       </div>
+      <StreakBanner {...streak} />
       <div className="library-controls">
         <h2>Repertoire</h2>
         <label>
@@ -673,7 +752,7 @@ export function Studio() {
                 <button
                   key={p.id}
                   className="piece"
-                  onClick={() => setSelected(p.id)}
+                  onClick={() => openPiece(p.id)}
                 >
                   <span className="score-icon" aria-hidden="true">
                     ♫
@@ -683,6 +762,16 @@ export function Studio() {
                     <small>
                       {p.genre || "Score"} · {p.file_type.toUpperCase()}
                     </small>
+                    {p.progress_summary && (
+                      <small>
+                        {[
+                          spotName(p.progress_summary),
+                          p.progress_summary.learnedCount + " learned",
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      </small>
+                    )}
                   </span>
                   <span>Open workspace</span>
                 </button>
@@ -695,7 +784,7 @@ export function Studio() {
           close={() => setAdd(false)}
           added={(p) => {
             setAdd(false);
-            setSelected(p.id);
+            openPiece(p.id);
             void load();
           }}
         />

@@ -39,6 +39,10 @@ export const APP_TABLES = [
   "takes",
   "improvement_points",
   "teacher_requests",
+  "practice_days",
+  "piece_progress",
+  "practice_sessions",
+  "point_coaching_state",
 ] as const;
 
 export const migrations: readonly MssqlMigration[] = [
@@ -224,6 +228,61 @@ CREATE TABLE dbo.restore_state (
       `
 IF NOT EXISTS (SELECT 1 FROM dbo.restore_state WHERE id = 1)
   INSERT INTO dbo.restore_state (id) VALUES (1);
+`,
+    ],
+  },
+  {
+    version: 4,
+    batches: [
+      `
+CREATE TABLE dbo.practice_days (
+  practice_date NVARCHAR(16) NOT NULL PRIMARY KEY,
+  piece_id NVARCHAR(128) NULL REFERENCES dbo.pieces(id) ON DELETE SET NULL,
+  source NVARCHAR(32) NOT NULL CHECK (source IN (N'manual', N'take', N'coaching')),
+  note NVARCHAR(500) NULL,
+  occurred_at NVARCHAR(64) NOT NULL
+);
+
+CREATE TABLE dbo.piece_progress (
+  piece_id NVARCHAR(128) NOT NULL PRIMARY KEY REFERENCES dbo.pieces(id) ON DELETE CASCADE,
+  current_section NVARCHAR(200) NOT NULL CONSTRAINT DF_piece_progress_section DEFAULT N'',
+  current_measure_start INT NULL,
+  current_measure_end INT NULL,
+  current_page INT NULL CHECK (current_page > 0),
+  learned_sections_json NVARCHAR(MAX) NOT NULL CONSTRAINT DF_piece_progress_learned DEFAULT N'[]' CHECK (ISJSON(learned_sections_json) = 1),
+  status_note NVARCHAR(1000) NOT NULL CONSTRAINT DF_piece_progress_note DEFAULT N'',
+  version INT NOT NULL CONSTRAINT DF_piece_progress_version DEFAULT 1 CHECK (version > 0),
+  tips_cache_key NVARCHAR(256) NULL,
+  tips_json NVARCHAR(MAX) NULL CHECK (tips_json IS NULL OR ISJSON(tips_json) = 1),
+  tips_generated_at NVARCHAR(64) NULL,
+  updated_at NVARCHAR(64) NOT NULL,
+  CHECK ((current_measure_start IS NULL AND current_measure_end IS NULL) OR
+         (current_measure_start IS NOT NULL AND current_measure_end IS NOT NULL AND
+          current_measure_start > 0 AND current_measure_end >= current_measure_start))
+);
+
+CREATE TABLE dbo.practice_sessions (
+  id NVARCHAR(128) NOT NULL PRIMARY KEY,
+  piece_id NVARCHAR(128) NOT NULL REFERENCES dbo.pieces(id) ON DELETE CASCADE,
+  selected_point_id NVARCHAR(128) NULL,
+  selected_point_version INT NULL,
+  suggestion_json NVARCHAR(MAX) NULL CHECK (suggestion_json IS NULL OR ISJSON(suggestion_json) = 1),
+  disposition NVARCHAR(32) NULL CHECK (disposition IS NULL OR disposition IN (N'pending', N'dismissed', N'snoozed', N'completed', N'empty')),
+  created_at NVARCHAR(64) NOT NULL,
+  responded_at NVARCHAR(64) NULL
+);
+
+CREATE TABLE dbo.point_coaching_state (
+  point_id NVARCHAR(128) NOT NULL PRIMARY KEY REFERENCES dbo.improvement_points(id) ON DELETE CASCADE,
+  passage_json NVARCHAR(MAX) NULL CHECK (passage_json IS NULL OR ISJSON(passage_json) = 1),
+  snoozed_until NVARCHAR(64) NULL,
+  last_suggested_at NVARCHAR(64) NULL,
+  last_dismissed_at NVARCHAR(64) NULL,
+  last_completed_at NVARCHAR(64) NULL,
+  cache_key NVARCHAR(256) NULL,
+  cached_coaching_json NVARCHAR(MAX) NULL CHECK (cached_coaching_json IS NULL OR ISJSON(cached_coaching_json) = 1),
+  updated_at NVARCHAR(64) NOT NULL
+);
 `,
     ],
   },

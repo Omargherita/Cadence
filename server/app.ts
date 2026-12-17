@@ -1,3 +1,6 @@
+import { ProactiveCoachingService, sessionIdentifier as sessionId } from "./features/piano/coaching.js";
+import { ProgressService } from "./features/piano/progress.js";
+import { StreakService } from "./features/piano/streak.js";
 import { isIP } from "node:net";
 import { classifyHttpError, HttpError } from "./errors.js";
 import { randomUUID, timingSafeEqual } from "node:crypto";
@@ -9,7 +12,7 @@ import { readFile } from "node:fs/promises";
 import { join, extname } from "node:path";
 import { z } from "zod";
 import { DateTime } from "luxon";
-import { passageSchema, categories } from "../shared/types.js";
+import { passageSchema, categories, pieceProgressInputSchema, type PieceProgressSummary } from "../shared/types.js";
 import { config, loadDesktopRuntimeEnv, type Config } from "./config.js";
 import {
   acquireDbRuntimeLock,
@@ -340,8 +343,11 @@ export async function buildApp(options: BuildOptions = {}) {
       await Promise.all(providers.map((p) => p.probe(ownershipSignal)));
     const reports = new ReportService(db, providers, cfg.tz, ownershipSignal, options.onReportReady),
       piano = new PianoService(db, media, previews, ownershipSignal),
-      takes = new TakeService(db, media, ownershipSignal),
+      streak = new StreakService(db, cfg.tz, ownershipSignal),
+      takes = new TakeService(db, media, ownershipSignal, streak),
       teacher = new TeacherService(db, media, previews, providers, ownershipSignal);
+    const progress = new ProgressService(db, media, previews, teacher, ownershipSignal);
+    const coaching = new ProactiveCoachingService(db, teacher, streak, cfg.tz, ownershipSignal);
     await teacher.init();
     const takeWorker = new TakeWorker(db, cfg, media, previews, takes, teacher, ownershipSignal);
     await takeWorker.recover();
@@ -421,9 +427,68 @@ export async function buildApp(options: BuildOptions = {}) {
       assertOwned();
       return { updated: await reports.read(id) };
     });
-    app.get("/api/v2/pieces", async () =>
-      db.query("SELECT * FROM dbo.pieces ORDER BY created_at;", [], ownershipSignal),
+    app.get("/api/v2/studio/streak", async () => streak.getSummary());
+    app.post("/api/v2/studio/practice-log", async (req, reply) => {
+      assertOwned();
+      const input = z.object({
+        pieceId: z.string().uuid().nullish(),
+        note: z.string().trim().max(500).nullish(),
+      }).parse(req.body);
+      return reply.code(201).send(await streak.logPractice({ ...input, source: "manual" }));
+    });
+    app.get("/api/v2/pieces", async () => {
+      const rows = await db.query<{ summary: string | null }>(
+        `SELECT p.*, (SELECT g.piece_id AS pieceId, g.current_section AS currentSection,
+           g.current_measure_start AS currentMeasureStart, g.current_measure_end AS currentMeasureEnd,
+           g.current_page AS currentPage, g.version, g.updated_at AS updatedAt,
+           (SELECT COUNT(*) FROM OPENJSON(g.learned_sections_json)) AS learnedCount
+           WHERE g.piece_id IS NOT NULL FOR JSON PATH, INCLUDE_NULL_VALUES, WITHOUT_ARRAY_WRAPPER) AS summary
+         FROM dbo.pieces p LEFT JOIN dbo.piece_progress g ON g.piece_id = p.id ORDER BY p.created_at;`,
+        [], ownershipSignal,
+      );
+      return rows.map(({ summary, ...piece }) => ({
+        ...piece, progress_summary: summary ? JSON.parse(summary) as PieceProgressSummary : null,
+      }));
+    });
+    async function progressPiece(params: unknown) {
+      const piece = await piano.get(idParam.parse(params).id);
+      if (!piece) throw new HttpError(404, "Piece not found");
+      return piece;
+    }
+    app.post("/api/v2/pieces/:id/practice-sessions", async (req) => {
+      assertOwned();
+      const input = z.object({ sessionId }).parse(req.body);
+      return coaching.startSession(await progressPiece(req.params), input.sessionId);
+    });
+    app.post("/api/v2/practice-sessions/:id/respond", async (req) => {
+      assertOwned();
+      const { id } = z.object({ id: sessionId }).parse(req.params);
+      const { action, days } = z.object({
+        action: z.enum(["dismiss", "snooze"]),
+        days: z.union([z.literal(1), z.literal(3), z.literal(7)]).optional(),
+      }).parse(req.body);
+      return { session: await coaching.respond(id, action, days) };
+    });
+    app.post("/api/v2/points/:id/coaching/complete", async (req) => {
+      assertOwned();
+      const { id } = idParam.parse(req.params);
+      const input = z.object({ sessionId: sessionId.optional() }).parse(req.body ?? {});
+      return { streak: await coaching.completeExercise(id, input.sessionId) };
+    });
+    app.get("/api/v2/pieces/:id/progress", async (req) =>
+      progress.get(await progressPiece(req.params)),
     );
+    app.put("/api/v2/pieces/:id/progress", async (req) => {
+      const piece = await progressPiece(req.params);
+      const input = pieceProgressInputSchema.parse(req.body);
+      assertOwned();
+      return progress.upsert(piece, input);
+    });
+    app.post("/api/v2/pieces/:id/progress/tips", async (req) => {
+      const piece = await progressPiece(req.params);
+      assertOwned();
+      return progress.generateTips(piece, true);
+    });
     app.get(
       "/api/v2/pieces/:id",
       async (req, reply) =>
@@ -725,6 +790,9 @@ export async function buildApp(options: BuildOptions = {}) {
       reports,
       piano,
       takes,
+      streak,
+      progress,
+      coaching,
       teacher,
       takeWorker,
     };

@@ -368,9 +368,16 @@ describe("Batch 3: SQL Server Backup/Restore Coordinator & Offline SQLite Import
     const srcData = makeTempDir();
     await seedPopulatedMssql(srcDb, srcData, "src");
 
+    await srcDb.execute(`
+      INSERT INTO dbo.practice_days VALUES (N'2026-01-01', N'src-piece', N'take', N'Run', N'2026-01-01');
+      INSERT INTO dbo.piece_progress VALUES (N'src-piece', N'Intro', 1, 4, 1, N'[]', N'Slow', 2, N'key', N'{}', N'2026-01-01', N'2026-01-01');
+      INSERT INTO dbo.practice_sessions VALUES (N'session', N'src-piece', N'ip-src', 1, N'{}', N'pending', N'2026-01-01', NULL);
+      INSERT INTO dbo.point_coaching_state VALUES (N'ip-src', N'{}', NULL, N'2026-01-01', NULL, NULL, N'key', N'{}', N'2026-01-01');
+    `);
+
     const externalBundle = join(makeTempDir(), "bundle-ext");
     const snapshot = await createBundleFromMssql(srcProv.dbConfig, srcData, externalBundle);
-    expect(snapshot.schemaVersion).toBe(3);
+    expect(snapshot.schemaVersion).toBe(4);
 
     // 1) Fresh (initially uninitialized) target DB & empty DATA dir.
     const freshProv = await withTestDb();
@@ -1350,11 +1357,19 @@ describe("Batch 3: SQL Server Backup/Restore Coordinator & Offline SQLite Import
       takes: "id",
       improvement_points: "id",
       teacher_requests: "id",
+      practice_days: "practice_date",
+      piece_progress: "piece_id",
+      practice_sessions: "id",
+      point_coaching_state: "point_id",
     };
 
     expect(TABLE_COLUMNS.takes).toBe(TAKE_COLUMNS);
     const sqliteTables = {} as Record<(typeof APP_TABLES)[number], Array<Record<string, unknown>>>;
     for (const table of APP_TABLES) {
+      if (["practice_days", "piece_progress", "practice_sessions", "point_coaching_state"].includes(table)) {
+        sqliteTables[table] = [];
+        continue;
+      }
       const cols = table === "takes" ? TAKE_COLUMNS : TABLE_COLUMNS[table];
       const rows = sqlite
         .prepare(`SELECT ${cols.join(", ")} FROM ${table} ORDER BY ${orderByForTable[table]}`)
@@ -1373,7 +1388,7 @@ describe("Batch 3: SQL Server Backup/Restore Coordinator & Offline SQLite Import
     expect(res.sqliteSchemaVersion).toBe(2);
     expect(res.importedCounts.task_events).toBe(3);
 
-    // Full SQLite -> SQL Server parity across EVERY column of EVERY row in all 12 APP_TABLES!
+    // Full SQLite -> SQL Server parity across EVERY column of EVERY row in all APP_TABLES!
     for (const table of APP_TABLES) {
       const cols = table === "takes" ? TAKE_COLUMNS : TABLE_COLUMNS[table];
       const mssqlRows = await targetDb.query<Record<string, unknown>>(
